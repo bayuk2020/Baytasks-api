@@ -3,6 +3,7 @@
 namespace App\Console;
 
 use App\Models\AppSetting;
+use App\Services\KantorAi\KedaluwarsaTanyaBalik;
 use App\Services\RecurringTaskService;
 use App\Services\DailyBriefing;
 use Illuminate\Console\Scheduling\Schedule;
@@ -109,6 +110,63 @@ class Kernel extends ConsoleKernel
             ->timezone('Asia/Jakarta')
             ->withoutOverlapping()
             ->appendOutputTo(storage_path('logs/morning_brief.log'));
+
+        /**
+         * KANTOR AI -- menutup pertanyaan tanya-balik Sekretaris yang tidak
+         * pernah dijawab, 24 jam setelah pesannya masuk (D-063).
+         *
+         * `->call()`, BUKAN `->command()`: alasannya sama dengan catatan
+         * panjang soal reminder di atas -- `->command()` menjalankan proses
+         * anak, dan CreateProcess gagal sporadis di mesin ini.
+         *
+         * Tiap jam, bukan tiap menit: batasnya 24 jam, jadi ketelitian menit
+         * tidak ada gunanya -- ini satu query per jam, bukan 1.440 per hari.
+         */
+        $schedule
+            ->call(function () {
+                try {
+                    app(KedaluwarsaTanyaBalik::class)->jalankan();
+                } catch (\Throwable $e) {
+                    \Illuminate\Support\Facades\Log::channel('stack')->error(
+                        'KedaluwarsaTanyaBalik gagal: ' . $e->getMessage(),
+                        ['file' => $e->getFile(), 'line' => $e->getLine()]
+                    );
+                    throw $e;
+                }
+            })->name('kantor-ai-kedaluwarsa-tanya-balik')
+            ->hourly()
+            ->timezone('Asia/Jakarta')
+            ->withoutOverlapping()
+            ->appendOutputTo(storage_path('logs/kantor_ai.log'));
+
+        /**
+         * FASE 1 -- cek saldo DeepSeek sekali sehari, 07.05 WIB.
+         *
+         * Lima menit sesudah laporan harian supaya dua notifikasi tidak
+         * berbarengan. `->call()` dengan alasan yang sama seperti di atas:
+         * `->command()` menjalankan proses anak dan CreateProcess gagal
+         * sporadis di mesin ini.
+         *
+         * Perintah induk menyebut ini "workflow harian" di n8n; ditaruh di
+         * Laravel karena notifikasi saldo justru paling dibutuhkan saat n8n
+         * mati (D-065).
+         */
+        $schedule
+            ->call(function () {
+                try {
+                    app(\Illuminate\Contracts\Console\Kernel::class)->call('kantor-ai:cek-saldo');
+                } catch (\Throwable $e) {
+                    \Illuminate\Support\Facades\Log::channel('stack')->error(
+                        'kantor-ai:cek-saldo gagal: ' . $e->getMessage(),
+                        ['file' => $e->getFile(), 'line' => $e->getLine()]
+                    );
+                    throw $e;
+                }
+            })->name('kantor-ai-cek-saldo')
+            ->dailyAt('07:05')
+            ->timezone('Asia/Jakarta')
+            ->withoutOverlapping()
+            ->appendOutputTo(storage_path('logs/kantor_ai.log'));
 
         /**
          * Nightly Summary (rekap habit/task/subtask selesai hari ini) -- setiap

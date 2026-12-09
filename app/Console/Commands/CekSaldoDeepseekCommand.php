@@ -112,7 +112,7 @@ class CekSaldoDeepseekCommand extends Command
 
         $tg->kirim(sprintf(
             "Saldo DeepSeek tinggal \$%.2f (ambang \$%.2f).\n"
-                .'Kalau habis, karyawan AI otomatis pindah ke provider gratis.',
+                ."Kalau habis, karyawan AI otomatis pindah ke provider gratis.",
             $saldo,
             $ambang
         ));

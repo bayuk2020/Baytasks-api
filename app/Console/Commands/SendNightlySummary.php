@@ -2,22 +2,21 @@
 
 namespace App\Console\Commands;
 
+use Illuminate\Console\Command;
 use App\Models\AppSetting;
 use App\Models\Habit;
 use App\Models\HabitLog;
-use App\Models\Subtask;
 use App\Models\Task;
+use App\Models\Subtask;
 use App\Models\TelegramSetting;
 use App\Services\IzinNotifikasi;
 use App\Services\TelegramService;
-use Carbon\Carbon;
-use Illuminate\Console\Command;
 use Illuminate\Support\Facades\Log;
+use Carbon\Carbon;
 
 class SendNightlySummary extends Command
 {
     protected $signature = 'baytasks:nightly-summary';
-
     protected $description = 'Kirim Nightly Summary jam 21:00 WIB';
 
     public function handle()
@@ -25,10 +24,9 @@ class SendNightlySummary extends Command
         Log::info('[baytasks:nightly-summary] START');
 
         $setting = TelegramSetting::first();
-        if (! $setting || ! $setting->chat_id) {
+        if (!$setting || !$setting->chat_id) {
             Log::warning('[baytasks:nightly-summary] ABORT: telegram_settings tidak ada / chat_id kosong');
             $this->warn('ABORT: chat_id Telegram belum diatur.');
-
             return 0;
         }
 
@@ -36,11 +34,10 @@ class SendNightlySummary extends Command
         // Jam diam tidak dihormati di sini: jamnya dipilih user sendiri.
         $izin = IzinNotifikasi::periksa('notif.nightly_summary.enabled', false, $setting);
 
-        if (! $izin['boleh']) {
-            Log::info('[baytasks:nightly-summary] SKIP: '.$izin['alasan']);
+        if (!$izin['boleh']) {
+            Log::info('[baytasks:nightly-summary] SKIP: ' . $izin['alasan']);
             // Dicetak supaya nightly_summary.log punya jejak alasannya.
-            $this->info('SKIP: '.$izin['alasan']);
-
+            $this->info('SKIP: ' . $izin['alasan']);
             return 0;
         }
 
@@ -65,8 +62,8 @@ class SendNightlySummary extends Command
 
         $habitDoneCount = 0;
         $totalHabit = $habits->count();
-        $habitText = '';
-        $streakText = '';
+        $habitText = "";
+        $streakText = "";
 
         foreach ($habits as $habit) {
             $isDone = in_array($habit->id, $doneHabitIds);
@@ -99,7 +96,7 @@ class SendNightlySummary extends Command
 
         // Blok Habit
         $msg .= "📈 <b>HABIT</b>\n";
-        $msg .= $habitText."\n";
+        $msg .= $habitText . "\n";
         $msg .= "Progress\n";
         $msg .= "$habitDoneCount / $totalHabit\n";
         $msg .= "{$habitPercentage}%\n\n";
@@ -137,10 +134,10 @@ class SendNightlySummary extends Command
         $msg .= "Habit\n{$habitPercentage}%\n\n";
         $msg .= "Task\n{$tasksDone->count()}\n\n";
         $msg .= "Subtask\n{$subtasksDone->count()}\n\n";
-        $msg .= 'Selamat malam Bay, selamat istirahat! Sampai jumpa besok 🌙';
+        $msg .= "Selamat malam Bay, selamat istirahat! Sampai jumpa besok 🌙";
 
         // Kirim Telegram
-        $telegram = new TelegramService;
+        $telegram = new TelegramService();
         $telegram->sendMessage($setting->chat_id, $msg);
 
         // Jejak waktu untuk panel status di halaman Setting.
@@ -148,7 +145,6 @@ class SendNightlySummary extends Command
 
         Log::info('[baytasks:nightly-summary] DONE -- terkirim.', ['habit_done' => $habitDoneCount, 'habit_total' => $totalHabit]);
         $this->info('Nightly summary sent successfully!');
-
         return 0;
     }
 }

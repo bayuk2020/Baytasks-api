@@ -37,14 +37,26 @@ class TelegramKantorAi
      * `$kode` kosong = notifikasi sistem (budget habis, saldo rendah), yang
      * memang bukan milik karyawan mana pun dan memakai bot default.
      */
+    /**
+     * Token bot satu karyawan, atau token notifikasi kalau tanpa kode.
+     *
+     * Pesan karyawan TIDAK pernah jatuh ke token notifikasi. Dulu iya, dan
+     * akibatnya terukur: `kantor_ai.telegram.token` jatuh ke
+     * TELEGRAM_BOT_TOKEN, jadi balasan dan tombol approval Sekretaris keluar
+     * dari bot PRODUKSI (@baytasks_bot). Tombol dari bot produksi mengirim
+     * callback ke webhook produksi, yang tidak pernah dilihat Kantor AI --
+     * jadi pintu approval Telegram kelihatan hidup padahal mati. Lebih baik
+     * tidak terkirim dan tercatat di log daripada terkirim dari bot yang
+     * salah (aturan keras #5, D-027).
+     *
+     * Tanpa kode (notifikasi anggaran FASE 1) cadangan itu tetap ada: isinya
+     * hanya satu arah, tidak ada tombol, dan sudah didokumentasikan di
+     * config/kantor_ai.php.
+     */
     public function token(?string $kode = null): string
     {
         if ($kode !== null && $kode !== '') {
-            $t = (string) config('kantor_ai.bot.'.strtolower($kode).'.token', '');
-
-            if ($t !== '') {
-                return $t;
-            }
+            return (string) config('kantor_ai.bot.'.strtolower($kode).'.token', '');
         }
 
         return (string) config('kantor_ai.telegram.token', '');

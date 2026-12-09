@@ -10,6 +10,7 @@ use App\Models\Approval;
 use App\Models\Memory;
 use App\Models\Reminder;
 use App\Models\Task;
+use App\Services\KantorAi\Alat;
 use App\Services\KantorAi\Dispatcher;
 use App\Services\KantorAi\Ingatan;
 use App\Services\KantorAi\Keputusan;
@@ -73,7 +74,15 @@ class KantorAiGerbangTest extends TestCase
             'system_prompt' => 'Jawab JSON.',
             'model_primary' => 'deepseek-flash',
             'model_fallback' => null,
-            'tools' => [],
+            // Karyawan uji bawaan punya semua alat: tes yang menguji
+            // penolakan alat memberi daftarnya sendiri lewat $ubah.
+            'tools' => [
+                Alat::CREATE_TASK,
+                Alat::CREATE_REMINDER,
+                Alat::CREATE_IDEA,
+                Alat::KIRIM_WA,
+                Alat::SERAH_TERIMA,
+            ],
             'requires_approval' => false,
             'is_active' => true,
             'daily_job_limit' => 50,
@@ -829,6 +838,172 @@ class KantorAiGerbangTest extends TestCase
             ->where('chat_key', self::CHAT)->count());
     }
 
+    public function test_balasan_job_serah_terima_dicatat_di_thread_yang_sama(): void
+    {
+        config(['kantor_ai.n8n.webhook_job' => '']);
+
+        $dari = $this->karyawan();
+        $untuk = $this->karyawan();
+
+        $r = $this->withHeaders($this->header())->postJson('/api/n8n/jobs/serah-terima', [
+            'dari' => $dari->code,
+            'untuk' => $untuk->code,
+            'pesan' => 'tolong catat jadwal foto produk',
+        ])->assertStatus(201);
+
+        $jobId = (int) $r->json('job.id');
+
+        $this->withHeaders($this->header())->postJson('/api/n8n/tg/keluar', [
+            'job_id' => $jobId,
+            'hasil' => [
+                'type' => 'task',
+                'title' => 'Jadwal foto produk',
+                'project_code' => 'PRIBADI',
+                'confidence' => 0.9,
+            ],
+            'model' => 'deepseek-flash',
+        ])->assertOk();
+
+        // Satu percakapan, satu thread: pesan pengirim DAN balasan karyawan
+        // duduk di chat_key yang sama. Balasannya tetap dikirim ke Telegram
+        // Bayu, tapi yang dicatat adalah koordinat job -- kalau tidak,
+        // riwayat karyawan ini tidak akan pernah terbaca utuh.
+        $thread = AiMessage::where('employee_id', $untuk->id)
+            ->where('chat_key', 'serah-terima:'.$dari->code)
+            ->orderBy('id')->pluck('role')->all();
+
+        $this->assertSame(['user', 'assistant'], $thread);
+        $this->assertSame(0, AiMessage::where('employee_id', $untuk->id)
+            ->where('chat_key', self::CHAT)->count());
+        $this->assertNotSame('', $this->tg->terkirim[0]['teks'] ?? '');
+    }
+
+    // =================================================================
+    // BOT: TIDAK PERNAH JATUH KE BOT PRODUKSI
+    // =================================================================
+
+    public function test_token_karyawan_tidak_jatuh_ke_token_notifikasi(): void
+    {
+        config([
+            'kantor_ai.bot.kosongan' => ['token' => '', 'secret' => 'x'],
+            // Nilai ini mewakili TELEGRAM_BOT_TOKEN: bot PRODUKSI.
+            'kantor_ai.telegram.token' => 'token-bot-produksi',
+        ]);
+
+        $tg = new TelegramKantorAi;
+
+        $this->assertSame('', $tg->token('kosongan'),
+            'Karyawan tanpa tokennya sendiri harus diam, bukan memakai bot produksi.');
+
+        // Tanpa kode (notifikasi anggaran FASE 1) cadangannya tetap ada.
+        $this->assertSame('token-bot-produksi', $tg->token());
+    }
+
+    // =================================================================
+    // ALAT PER KARYAWAN
+    // =================================================================
+
+    public function test_hasil_yang_butuh_alat_tak_dimiliki_ditolak_tanpa_menulis_apa_pun(): void
+    {
+        $k = $this->karyawan(['tools' => [Alat::CREATE_IDEA]]);
+        $job = $this->jobPesan($k, 'wa pak budi soal jersey');
+
+        $sebelum = Task::count();
+
+        $this->keluar($job, [
+            'type' => 'tugas',
+            'title' => 'Hubungi Pak Budi',
+            'project_code' => 'BISNIS',
+            'confidence' => 0.95,
+        ])->assertStatus(403)->assertJson(['alat' => Alat::CREATE_TASK]);
+
+        // Tidak ada yang ditulis, dan jobnya gagal dengan alasan yang jelas.
+        $this->assertSame($sebelum, Task::count());
+        $this->assertSame(AiJob::STATUS_FAILED, AiJob::find($job)->status);
+        $this->assertStringContainsString('create_task', (string) AiJob::find($job)->error);
+
+        // Bayu diberi tahu alat mana yang kurang -- dia yang mengaturnya.
+        $teks = $this->tg->terkirim[0]['teks'];
+        $this->assertStringContainsString('create_task', $teks);
+        $this->assertStringContainsString('create_idea', $teks);
+    }
+
+    public function test_karyawan_tanpa_alat_tetap_bisa_ngobrol(): void
+    {
+        $k = $this->karyawan(['tools' => []]);
+        $job = $this->jobPesan($k, 'pagi');
+
+        $this->keluar($job, ['type' => 'ngobrol', 'balasan' => 'Pagi, Bay.', 'confidence' => 0.4])
+            ->assertOk()->assertJson(['tipe' => 'ngobrol']);
+
+        $this->assertSame(AiJob::STATUS_DONE, AiJob::find($job)->status);
+    }
+
+    public function test_tombol_hanya_menawarkan_tipe_yang_alatnya_dimiliki(): void
+    {
+        $k = $this->karyawan(['tools' => [Alat::CREATE_IDEA]]);
+        $job = $this->jobPesan($k, 'jersey silat anak');
+
+        $this->keluar($job, [
+            'type' => 'tugas', 'title' => 'Jersey silat anak', 'ambigu' => true, 'confidence' => 0.4,
+        ])->assertOk()->assertJson(['tipe' => 'ambigu']);
+
+        $data = [];
+
+        foreach ($this->tg->terkirim[0]['tombol'] as $baris) {
+            foreach ($baris as $tombol) {
+                $data[] = $tombol['callback_data'];
+            }
+        }
+
+        $this->assertContains('k|ide|'.$job, $data);
+        $this->assertContains('k|batal|'.$job, $data);
+        $this->assertNotContains('k|tugas|'.$job, $data);
+        $this->assertNotContains('k|reminder|'.$job, $data);
+    }
+
+    public function test_tombol_lama_tetap_diperiksa_waktu_diklik(): void
+    {
+        $k = $this->karyawan(['tools' => [Alat::CREATE_IDEA]]);
+        $asal = $this->jobPesan($k, 'beli lakban');
+
+        $sebelum = Task::count();
+
+        // Tombolnya dibuat waktu karyawan masih punya create_task, lalu
+        // alatnya dicabut. Yang menentukan adalah izin saat tombol DIKLIK,
+        // bukan saat tombol dibuat.
+        $this->masuk($k, [
+            'update_id' => 777301,
+            'callback_query' => [
+                'id' => 'cb-alat',
+                'data' => 'k|tugas|'.$asal,
+                'message' => [
+                    'message_id' => 5301,
+                    'chat' => ['id' => (int) self::CHAT],
+                    'reply_to_message' => ['message_id' => 4301, 'text' => 'beli lakban'],
+                ],
+            ],
+        ])->assertStatus(403);
+
+        $this->assertSame($sebelum, Task::count());
+    }
+
+    public function test_serah_terima_ditolak_kalau_pengirim_tak_punya_alatnya(): void
+    {
+        config(['kantor_ai.n8n.webhook_job' => '']);
+
+        $dari = $this->karyawan(['tools' => [Alat::CREATE_TASK]]);
+        $untuk = $this->karyawan();
+
+        $this->withHeaders($this->header())->postJson('/api/n8n/jobs/serah-terima', [
+            'dari' => $dari->code,
+            'untuk' => $untuk->code,
+            'pesan' => 'kerjakan ini',
+        ])->assertStatus(422);
+
+        $this->assertSame(0, AiJob::where('employee_id', $untuk->id)->count());
+    }
+
     public function test_serah_terima_ke_karyawan_nonaktif_ditolak(): void
     {
         $dari = $this->karyawan();
@@ -854,16 +1029,40 @@ class KantorAiGerbangTest extends TestCase
             'pesan' => 'rancang poster jersey',
         ])->assertStatus(201);
 
-        $jobId = $r->json('job.id');
+        $jobId = (int) $r->json('job.id');
+        $kunci = app(Dispatcher::class)->kunciJob($jobId);
+
+        // Tanpa kunci per job: ditolak walaupun X-N8N-Key benar. Webhook n8n
+        // terbuka ke publik, jadi kunci n8n saja tidak cukup.
+        $this->withHeaders($this->header())
+            ->getJson('/api/n8n/jobs/'.$jobId.'/konteks')
+            ->assertStatus(403);
 
         $k = $this->withHeaders($this->header())
-            ->getJson('/api/n8n/jobs/'.$jobId.'/konteks')
+            ->getJson('/api/n8n/jobs/'.$jobId.'/konteks?kunci='.$kunci)
             ->assertOk();
 
         $this->assertSame($untuk->code, $k->json('kode'));
         $this->assertSame('rancang poster jersey', $k->json('pesan'));
         $this->assertStringContainsString('rancang poster jersey', $k->json('isi_pengguna'));
         $this->assertStringContainsString('Sekarang: ', $k->json('isi_pengguna'));
+    }
+
+    public function test_gagal_total_menandai_job_failed_dan_memberi_tahu_bayu(): void
+    {
+        $k = $this->karyawan();
+        $job = $this->jobPesan($k);
+
+        $this->withHeaders($this->header())->postJson('/api/n8n/tg/keluar', [
+            'job_id' => $job,
+            'gagal' => true,
+            'alasan' => 'tidak ada provider yang menjawab',
+        ])->assertOk()->assertJsonPath('rute', 'gagal');
+
+        $segar = AiJob::find($job);
+        $this->assertSame(AiJob::STATUS_FAILED, $segar->status);
+        $this->assertStringContainsString('tidak ada provider', $segar->error);
+        $this->assertStringContainsString('Gagal memproses pesan ini', $this->tg->terkirim[0]['teks']);
     }
 
     public function test_penjaga_kunci_n8n_tetap_berlaku_untuk_gerbang(): void

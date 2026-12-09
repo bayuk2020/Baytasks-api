@@ -204,6 +204,15 @@ return [
     | supaya memindahkan Sekretaris ke gerbang generik tidak butuh satu pun
     | baris .env baru. Keduanya menunjuk bot TEST (aturan keras #5).
     |
+    | Rantainya BERHENTI di sini: kalau kedua env itu kosong, karyawan tidak
+    | mengirim apa pun dan menulisnya di log. Ia TIDAK jatuh lagi ke
+    | `kantor_ai.telegram.token`, yang cadangannya adalah TELEGRAM_BOT_TOKEN
+    | alias bot produksi. Itu sempat terjadi 2026-12-09: balasan dan tombol
+    | approval Sekretaris keluar dari @baytasks_bot, dan tombol dari bot
+    | produksi mengirim callback ke webhook produksi yang tidak pernah dilihat
+    | Kantor AI -- pintu approval Telegram kelihatan hidup padahal mati.
+    | Lihat TelegramKantorAi::token().
+    |
     */
     'bot' => [
         'sekretaris' => [

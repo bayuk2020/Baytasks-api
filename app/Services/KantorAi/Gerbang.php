@@ -346,6 +346,24 @@ class Gerbang
             return ['http' => 200, 'body' => ['success' => false, 'rute' => 'callback', 'alasan' => 'type tidak sah']];
         }
 
+        // Tombol lama tetap bisa diklik berhari-hari sesudah alat karyawan
+        // diubah, jadi izinnya diperiksa di sini juga, bukan hanya waktu
+        // tombolnya dibuat.
+        $alatTombol = Alat::untukTipe($tipe);
+
+        if ($alatTombol !== null && ! Alat::punya($karyawan, $alatTombol)) {
+            $alasan = Alat::alasanTolak($karyawan, $alatTombol);
+
+            $this->tutupJob($job, AiJob::STATUS_FAILED, ['tipe_ditolak' => $tipe], $alasan);
+            $this->tg->jawabCallback($p['query_id'], 'Alat tidak dimiliki.', $karyawan->code);
+            $this->hapusTombol($p, $karyawan->code, $alasan);
+
+            return ['http' => 403, 'body' => [
+                'success' => false, 'rute' => 'callback', 'tipe' => $tipe,
+                'alat' => $alatTombol, 'message' => $alasan,
+            ]];
+        }
+
         $this->tg->jawabCallback($p['query_id'], '', $karyawan->code);
 
         if ($tipe === 'batal') {
@@ -497,6 +515,29 @@ class Gerbang
             return $this->keluarAmbigu($karyawan, $job, $chatId, $hasil);
         }
 
+        // Izin diperiksa SEBELUM apa pun dikerjakan: satu baris JSON dari
+        // model tidak boleh membuat karyawan melakukan hal yang bukan
+        // pekerjaannya. Lihat Alat untuk alasan lengkapnya.
+        $alat = Alat::untukTipe($tipe);
+
+        if ($alat !== null && ! Alat::punya($karyawan, $alat)) {
+            $alasan = Alat::alasanTolak($karyawan, $alat);
+
+            $this->tutupJob($job, AiJob::STATUS_FAILED, ['tipe_ditolak' => $tipe], $alasan);
+            $this->balasDanCatat($karyawan, $job, $chatId, $alasan);
+
+            Log::warning('[KantorAi] Hasil ditolak: alat tidak dimiliki.', [
+                'job' => $job->id, 'karyawan' => $karyawan->code, 'tipe' => $tipe, 'alat' => $alat,
+            ]);
+
+            return ['http' => 403, 'body' => [
+                'success' => false,
+                'tipe' => $tipe,
+                'alat' => $alat,
+                'message' => $alasan,
+            ]];
+        }
+
         if ($tipe === 'ngobrol') {
             $balasan = trim((string) ($hasil['balasan'] ?? ''));
 
@@ -527,6 +568,44 @@ class Gerbang
     }
 
     /**
+     * Seluruh rantai LLM tidak menjawab, atau workflow patah di tengah.
+     *
+     * Satu tempat untuk semua kegagalan, dan TIDAK PERNAH diam-diam: job
+     * ditandai `failed` dan Bayu diberi tahu. Pesan kegagalan keluar dari
+     * jalur yang sama dengan pesan sukses, supaya tidak ada cabang yang
+     * kebetulan tidak punya pengirim.
+     *
+     * @return array{http: int, body: array}
+     */
+    public function gagal(int $jobId, string $alasan): array
+    {
+        $job = AiJob::with('employee')->find($jobId);
+
+        if (! $job) {
+            return ['http' => 404, 'body' => ['success' => false, 'message' => 'job tidak ada']];
+        }
+
+        $input = (array) ($job->input ?? []);
+        $chatId = (string) (($input['tg']['chat_id'] ?? '') ?: config('kantor_ai.telegram.chat_id'));
+
+        $this->tutupJob($job, AiJob::STATUS_FAILED, [], $alasan);
+
+        $this->tg->kirimPesan(
+            "Gagal memproses pesan ini.\nSebab: ".mb_substr($alasan, 0, 500)
+            ."\n\nJob #{$job->id} ditandai failed di BayTasks. Coba kirim ulang.",
+            $chatId,
+            $job->employee?->code,
+        );
+
+        return ['http' => 200, 'body' => [
+            'success' => false,
+            'rute' => 'gagal',
+            'job_id' => $job->id,
+            'alasan' => $alasan,
+        ]];
+    }
+
+    /**
      * Ambigu: tanya balik dengan tombol, job menunggu JAWABAN (bukan izin).
      *
      * `waiting_input`, bukan `waiting_approval` (D-063): sapaan yang tidak
@@ -547,16 +626,23 @@ class Gerbang
 
         $teks .= "\n\nIni yang mana?";
 
-        $tombol = [
-            [
-                ['text' => 'Tugas', 'callback_data' => 'k|tugas|'.$job->id],
-                ['text' => 'Reminder', 'callback_data' => 'k|reminder|'.$job->id],
-                ['text' => 'Ide', 'callback_data' => 'k|ide|'.$job->id],
-            ],
-            [
-                ['text' => 'Bukan apa-apa', 'callback_data' => 'k|batal|'.$job->id],
-            ],
-        ];
+        // Tombol disaring menurut alat karyawan: pintu ini tidak pernah
+        // menawarkan hal yang karyawannya tidak boleh kerjakan. Lebih baik
+        // daripada menolak sesudah Bayu menekan tombolnya.
+        $pilihan = [];
+
+        foreach (['tugas' => 'Tugas', 'reminder' => 'Reminder', 'ide' => 'Ide'] as $kode => $label) {
+            $alat = Alat::untukTipe($kode);
+
+            if ($alat === null || Alat::punya($karyawan, $alat)) {
+                $pilihan[] = ['text' => $label, 'callback_data' => 'k|'.$kode.'|'.$job->id];
+            }
+        }
+
+        $tombol = array_values(array_filter([
+            $pilihan,
+            [['text' => 'Bukan apa-apa', 'callback_data' => 'k|batal|'.$job->id]],
+        ]));
 
         $kirim = $this->tg->kirimPesan($teks, $chatId, $karyawan->code, $tombol);
 
@@ -746,10 +832,14 @@ class Gerbang
     {
         $this->tg->kirimPesan($teks, $chatId, $karyawan->code);
 
+        // DIKIRIM ke chat Bayu, tapi DICATAT di koordinat job: untuk job
+        // serah terima itu thread karyawan pengirim, bukan chat Bayu.
+        [$channel, $chatKey] = Ingatan::koordinat((array) ($job->input ?? []));
+
         $this->ingatan->catatPesan(
             $karyawan,
-            AiMessage::CHANNEL_TELEGRAM,
-            $chatId,
+            $channel,
+            $chatKey !== '' ? $chatKey : $chatId,
             AiMessage::ROLE_KARYAWAN,
             $teks,
             $job->id,

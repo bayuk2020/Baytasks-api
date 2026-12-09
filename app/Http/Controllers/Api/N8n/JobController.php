@@ -207,8 +207,19 @@ class JobController extends Controller
      * dengan ingatan — n8n tidak menyusun prompt sendiri, karena ingatan
      * hidup di MySQL dan n8n tidak menyimpan state (aturan keras #1).
      */
-    public function konteks(int $id, Dispatcher $dispatcher)
+    public function konteks(Request $request, int $id, Dispatcher $dispatcher)
     {
+        // Kunci per job, DI ATAS X-N8N-Key. Alasannya bukan paranoia: webhook
+        // n8n terbuka ke publik, dan workflow job memanggil endpoint ini
+        // dengan kunci n8n miliknya sendiri. Tanpa pagar ini, siapa pun yang
+        // menebak sebuah job_id bisa menyuruh job berjalan lewat webhook, dan
+        // tiap job yang jalan memakai uang.
+        $kunci = (string) $request->query('kunci', '');
+
+        if (! $dispatcher->kunciJobSah($id, $kunci)) {
+            return response()->json(['success' => false, 'message' => 'Kunci job tidak sah.'], 403);
+        }
+
         $job = AiJob::with('employee')->find($id);
 
         if (! $job) {

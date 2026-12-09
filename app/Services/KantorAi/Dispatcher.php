@@ -201,7 +201,16 @@ class Dispatcher
             return 'lewat';
         }
 
-        $ok = $this->panggilN8n($url, ['job_id' => $jobId]);
+        $ok = $this->panggilN8n($url, [
+            'job_id' => $jobId,
+            // Kunci sekali-pakai per job. Webhook n8n TERBUKA ke publik
+            // (tunnel mengizinkan ^/webhook/), dan workflow jobnya memanggil
+            // Laravel dengan X-N8N-Key miliknya sendiri — jadi tanpa kunci ini
+            // siapa pun yang menebak sebuah job_id bisa menyuruh job berjalan,
+            // dan itu memakai uang. Membuat credential header di n8n butuh UI
+            // (C1); HMAC ini tidak butuh apa pun.
+            'kunci' => $this->kunciJob($jobId),
+        ]);
 
         if (! $ok) {
             $this->kembalikan($jobId, 'n8n tidak menjawab');
@@ -231,6 +240,17 @@ class Dispatcher
         ?AiJob $jobInduk = null,
         ?\DateTimeInterface $jadwal = null,
     ): array {
+        // Izin ada di PENGIRIM, bukan penerima: karyawan yang tidak punya
+        // alat serah terima tidak boleh membuat pekerjaan untuk orang lain,
+        // sekalipun modelnya memintanya.
+        if (! Alat::punya($dari, Alat::SERAH_TERIMA)) {
+            return [
+                'ok' => false,
+                'alasan' => Alat::alasanTolak($dari, Alat::SERAH_TERIMA),
+                'job' => null,
+            ];
+        }
+
         $tujuan = AiEmployee::where('code', strtolower($kodeTujuan))->first();
 
         if (! $tujuan) {
@@ -288,9 +308,7 @@ class Dispatcher
         $pesan = (string) ($input['pesan'] ?? '');
         $chatId = (string) ($input['tg']['chat_id'] ?? '');
 
-        [$channel, $chatKey] = ($input['rute'] ?? '') === 'serah-terima'
-            ? [AiMessage::CHANNEL_WEB, 'serah-terima:'.($input['dari'] ?? '?')]
-            : [AiMessage::CHANNEL_TELEGRAM, $chatId];
+        [$channel, $chatKey] = Ingatan::koordinat($input);
 
         $blok = $this->ingatan->blok($karyawan, $pesan, $channel, $chatKey);
 
@@ -303,6 +321,21 @@ class Dispatcher
             'isi_pengguna' => SkemaSekretaris::isiPengguna($pesan, null, $blok['teks']),
             'ingatan' => ['catatan' => $blok['jumlah_catatan'], 'riwayat' => $blok['jumlah_riwayat']],
         ];
+    }
+
+    /**
+     * HMAC job_id dengan kunci n8n. Bukan token acak yang disimpan: tidak
+     * perlu kolom baru, tidak perlu dibersihkan, dan tetap tidak bisa dipalsu
+     * tanpa `services.n8n.key`.
+     */
+    public function kunciJob(int $jobId): string
+    {
+        return hash_hmac('sha256', 'job:'.$jobId, (string) config('services.n8n.key', ''));
+    }
+
+    public function kunciJobSah(int $jobId, string $kunci): bool
+    {
+        return hash_equals($this->kunciJob($jobId), $kunci);
     }
 
     /** Job yang gagal diserahkan dikembalikan ke antrian apa adanya. */

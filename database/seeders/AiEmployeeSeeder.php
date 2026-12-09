@@ -43,7 +43,18 @@ class AiEmployeeSeeder extends Seeder
                 'model_primary' => 'deepseek-flash',
                 'model_fallback' => 'gemini-3.5-flash-lite',
                 'model_settings' => self::PENGATURAN_SEKRETARIS,
-                'tools' => ['create_task', 'create_reminder', 'create_idea'],
+                // FASE 2: daftar ini sekarang DIPERIKSA di pintu keluar
+                // (lihat App\Services\KantorAi\Alat), jadi isinya harus sama
+                // dengan yang Sekretaris benar-benar lakukan: `kirim_wa` ada
+                // karena jalur approval WA sudah hidup sejak FASE 1, dan
+                // `serah_terima` karena dia yang melempar pekerjaan ke CEO.
+                'tools' => [
+                    'create_task',
+                    'create_reminder',
+                    'create_idea',
+                    'kirim_wa',
+                    'serah_terima',
+                ],
                 // Sekretaris hanya menulis ke BayTasks. Tidak ada aksi keluar
                 // (posting, kirim pesan), jadi tidak butuh approval (D-012).
                 'requires_approval' => false,
@@ -93,6 +104,50 @@ class AiEmployeeSeeder extends Seeder
         $this->perbaikiModelUsang();
         $this->perbaikiPromptUsang();
         $this->perbaikiPengaturanModel();
+        $this->perbaikiAlat();
+    }
+
+    /**
+     * Alat per karyawan, untuk baris yang sudah ada.
+     *
+     * Wajib ada: sejak FASE 2 kolom `tools` DIPERIKSA di pintu keluar
+     * (App\Services\KantorAi\Alat). `firstOrCreate` tidak menyentuh baris
+     * lama, jadi tanpa perbaikan ini Sekretaris yang sudah berjalan tetap
+     * memegang tiga alat lamanya -- dan jalur WA serta serah terima yang
+     * sudah hidup sejak FASE 1 akan ditolak pintu keluarnya sendiri.
+     *
+     * Hanya MENAMBAH, tidak pernah mengurangi: kalau Bayu mencabut sebuah
+     * alat dari database dengan sengaja, seeder tidak boleh memasangnya lagi
+     * di belakang punggungnya. Yang ditambahkan hanya alat yang dari awal
+     * memang sudah dipakai karyawannya.
+     */
+    private function perbaikiAlat(): void
+    {
+        $wajib = [
+            'sekretaris' => ['create_task', 'create_reminder', 'create_idea', 'kirim_wa', 'serah_terima'],
+        ];
+
+        foreach ($wajib as $code => $alat) {
+            $employee = AiEmployee::where('code', $code)->first();
+
+            if (! $employee) {
+                continue;
+            }
+
+            $punya = array_values(array_filter((array) ($employee->tools ?? []), 'is_string'));
+            $kurang = array_values(array_diff($alat, $punya));
+
+            if ($kurang === []) {
+                $this->command->line("  = alat {$code} sudah lengkap");
+
+                continue;
+            }
+
+            $employee->tools = array_values(array_unique(array_merge($punya, $kurang)));
+            $employee->save();
+
+            $this->command->info("  ~ alat {$code} ditambah: ".implode(', ', $kurang));
+        }
     }
 
     /**

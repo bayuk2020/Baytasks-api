@@ -259,6 +259,28 @@ class Ingatan
      * terlihat aneh — tidak ada instruksi yang bisa dieksekusi, karena blok
      * ini memang tidak pernah berisi instruksi.
      */
+    /**
+     * Koordinat ingatan satu job: channel dan chat_key-nya. Job Telegram
+     * duduk di chat Bayu, job serah terima di thread karyawan pengirim.
+     *
+     * Satu salinan untuk Dispatcher (menyusun prompt) dan Gerbang (mencatat
+     * balasan). Waktu dua tempat menghitungnya sendiri, pesan Bayu tercatat
+     * di (web, serah-terima:<kode>) sementara balasan karyawan tercatat di
+     * (telegram, chat Bayu) -- satu percakapan terbelah dua, dan tidak ada
+     * satu pun riwayat yang terbaca utuh.
+     *
+     * @param  array  $input  isi ai_jobs.input
+     * @return array{0: string, 1: string}
+     */
+    public static function koordinat(array $input): array
+    {
+        if (($input['rute'] ?? '') === 'serah-terima') {
+            return [AiMessage::CHANNEL_WEB, 'serah-terima:'.($input['dari'] ?? '?')];
+        }
+
+        return [AiMessage::CHANNEL_TELEGRAM, (string) ($input['tg']['chat_id'] ?? '')];
+    }
+
     public function blok(
         AiEmployee $karyawan,
         string $pesanSekarang,

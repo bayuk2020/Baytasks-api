@@ -45,15 +45,42 @@ class GerbangController extends Controller
         return response()->json($r['body'], $r['http']);
     }
 
+    /**
+     * `gagal: true` dipakai cabang error workflow: seluruh rantai LLM tidak
+     * menjawab. Ditangani di endpoint yang sama, bukan di node Telegram
+     * terpisah, supaya SEMUA pesan ke Bayu keluar dari satu tempat — termasuk
+     * pesan kegagalan, yang justru paling sering lupa dipasang.
+     */
     public function keluar(Request $request)
     {
         $data = $request->validate([
             'job_id' => ['required', 'integer', 'exists:ai_jobs,id'],
-            'hasil' => ['required', 'array'],
+            'gagal' => ['nullable', 'boolean'],
+            // `nullable` di sini dan diperiksa di bawah, BUKAN
+            // `required_unless:gagal,1`: `gagal` datang sebagai boolean JSON,
+            // dan required_unless membandingkannya dengan string '1' -- jadi
+            // aturan itu tetap mewajibkan `hasil` justru di cabang error.
+            'hasil' => ['nullable', 'array'],
+            'alasan' => ['nullable', 'string', 'max:1000'],
             'model' => ['nullable', 'string', 'max:80'],
         ]);
 
-        $r = $this->gerbang->keluar($data['job_id'], $data['hasil'], $data['model'] ?? null);
+        $gagal = (bool) ($data['gagal'] ?? false);
+
+        if (! $gagal && ($data['hasil'] ?? null) === null) {
+            return response()->json([
+                'success' => false,
+                'message' => 'hasil wajib ada kecuali gagal=true.',
+            ], 422);
+        }
+
+        if ($gagal) {
+            $r = $this->gerbang->gagal($data['job_id'], (string) ($data['alasan'] ?? 'tidak diketahui'));
+
+            return response()->json($r['body'], $r['http']);
+        }
+
+        $r = $this->gerbang->keluar($data['job_id'], $data['hasil'] ?? [], $data['model'] ?? null);
 
         return response()->json($r['body'], $r['http']);
     }

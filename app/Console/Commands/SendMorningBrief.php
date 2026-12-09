@@ -2,16 +2,15 @@
 
 namespace App\Console\Commands;
 
-use Illuminate\Console\Command;
 use App\Models\AppSetting;
 use App\Models\Board;
-use App\Services\IzinNotifikasi;
 use App\Models\Habit;
 use App\Models\Task;
 use App\Models\TelegramSetting;
+use App\Services\IzinNotifikasi;
 use App\Services\TelegramService;
+use Illuminate\Console\Command;
 use Illuminate\Support\Facades\Log;
-use Carbon\Carbon;
 
 class SendMorningBrief extends Command
 {
@@ -19,6 +18,7 @@ class SendMorningBrief extends Command
     // mengirim apa pun ke Telegram. Dipakai untuk memeriksa tata letak
     // (pengelompokan board, penanda baris) tanpa membanjiri chat.
     protected $signature = 'baytasks:morning-brief {--dry-run : Cetak pesan ke layar, jangan kirim ke Telegram}';
+
     protected $description = 'Kirim Morning Quest Log jam 07:00 WIB';
 
     public function handle()
@@ -28,9 +28,10 @@ class SendMorningBrief extends Command
         $kering = (bool) $this->option('dry-run');
 
         $setting = TelegramSetting::first();
-        if (!$setting || !$setting->chat_id) {
+        if (! $setting || ! $setting->chat_id) {
             Log::warning('[baytasks:morning-brief] ABORT: telegram_settings tidak ada / chat_id kosong');
             $this->warn('ABORT: chat_id Telegram belum diatur.');
+
             return 0;
         }
 
@@ -41,17 +42,17 @@ class SendMorningBrief extends Command
         //
         // --dry-run menembus semua syarat itu karena tidak mengirim apa pun;
         // gunanya memang memeriksa tampilan kapan saja.
-        if (!$kering) {
+        if (! $kering) {
             $izin = IzinNotifikasi::periksa('notif.morning_brief.enabled', false, $setting);
 
-            if (!$izin['boleh']) {
-                Log::info('[baytasks:morning-brief] SKIP: ' . $izin['alasan']);
+            if (! $izin['boleh']) {
+                Log::info('[baytasks:morning-brief] SKIP: '.$izin['alasan']);
 
                 // Dicetak ke stdout dengan sengaja. Dulu command ini keluar
                 // tanpa mencetak apa pun, jadi morning_brief.log tidak ikut
                 // tersentuh dan sekilas tampak seperti command tidak pernah
                 // jalan sama sekali -- jejak palsu yang sempat menyesatkan.
-                $this->info('SKIP: ' . $izin['alasan']);
+                $this->info('SKIP: '.$izin['alasan']);
 
                 return 0;
             }
@@ -112,10 +113,12 @@ class SendMorningBrief extends Command
         // itu tidak punya glyph, jadi muncul sebagai kotak kosong / tanda tanya.
         // Emoji habit sendiri sudah berfungsi sebagai penanda baris.
         $msg .= "🎯 <b>MAIN QUEST (Habit)</b>\n";
-        if ($targetHabit == 0) $msg .= "<i>Tidak ada habit hari ini.</i>\n";
+        if ($targetHabit == 0) {
+            $msg .= "<i>Tidak ada habit hari ini.</i>\n";
+        }
         foreach ($habits as $habit) {
             $emoji = trim((string) $habit->emoji);
-            $msg .= ($emoji !== '' ? "{$emoji} " : '• ') . $this->teks($habit->title) . "\n";
+            $msg .= ($emoji !== '' ? "{$emoji} " : '• ').$this->teks($habit->title)."\n";
         }
         $msg .= "\n━━━━━━━━━━━━━━━━━━━━━━\n\n";
 
@@ -124,7 +127,9 @@ class SendMorningBrief extends Command
         // dari board berbeda (Kerjaan / BayTasks Launch / Personal) tercampur
         // dan tidak ada cara membedakannya di layar Telegram.
         $msg .= "📌 <b>TASK</b>\n";
-        if ($targetTask == 0) $msg .= "\n<i>Tidak ada task tersisa. Kamu bebas!</i>\n";
+        if ($targetTask == 0) {
+            $msg .= "\n<i>Tidak ada task tersisa. Kamu bebas!</i>\n";
+        }
 
         // Kunci grup dinormalkan ke int. Task tanpa board (board_id NULL) akan
         // jadi kunci 0 -- kalau dibiarkan null, Collection mengubahnya jadi ''
@@ -146,7 +151,7 @@ class SendMorningBrief extends Command
 
             // Board yang tidak punya task tersisa tidak dicetak sama sekali,
             // supaya tidak ada judul kosong menggantung.
-            if (!$daftar || $daftar->isEmpty()) {
+            if (! $daftar || $daftar->isEmpty()) {
                 continue;
             }
 
@@ -154,13 +159,13 @@ class SendMorningBrief extends Command
             $emojiBoard = trim((string) ($board->emoji ?? ''));
             $namaBoard = $board->name ?? 'Tanpa Board';
 
-            $msg .= "\n" . ($emojiBoard !== '' ? "{$emojiBoard} " : '📁 ')
-                . '<b>' . $this->teks($namaBoard) . '</b> (' . $daftar->count() . ")\n";
+            $msg .= "\n".($emojiBoard !== '' ? "{$emojiBoard} " : '📁 ')
+                .'<b>'.$this->teks($namaBoard).'</b> ('.$daftar->count().")\n";
 
             foreach ($daftar as $task) {
-                $msg .= '• ' . $this->teks($task->title) . "\n";
+                $msg .= '• '.$this->teks($task->title)."\n";
                 foreach ($task->subtasks as $subtask) {
-                    $msg .= '   - ' . $this->teks($subtask->title) . "\n";
+                    $msg .= '   - '.$this->teks($subtask->title)."\n";
                     $targetSubtask++; // Hitung total subtask
                 }
             }
@@ -172,17 +177,18 @@ class SendMorningBrief extends Command
         $msg .= "Habit : $targetHabit\n";
         $msg .= "Task : $targetTask\n";
         $msg .= "Subtask : $targetSubtask\n\n";
-        $msg .= "Semoga harimu produktif! 🚀";
+        $msg .= 'Semoga harimu produktif! 🚀';
 
         if ($kering) {
             $this->line($msg);
             $this->newLine();
             $this->info('[DRY RUN] Pesan di atas TIDAK dikirim ke Telegram.');
+
             return 0;
         }
 
         // Kirim Telegram
-        $telegram = new TelegramService();
+        $telegram = new TelegramService;
         $telegram->sendMessage($setting->chat_id, $msg);
 
         // Jejak waktu untuk panel status di halaman Setting. Tanpa ini,
@@ -191,6 +197,7 @@ class SendMorningBrief extends Command
 
         Log::info('[baytasks:morning-brief] DONE -- terkirim.', ['habit_count' => $targetHabit, 'task_count' => $targetTask]);
         $this->info('Morning brief sent successfully!');
+
         return 0;
     }
 

@@ -2,28 +2,28 @@
 
 namespace App\Console\Commands;
 
-use Illuminate\Console\Command;
 use App\Models\AppSetting;
-use App\Models\Task;
 use App\Models\Habit;
+use App\Models\Task;
 use App\Services\IzinNotifikasi;
 use App\Services\TelegramService;
-use App\Models\TelegramSetting;
-use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Cache; // Wajib tambah ini buat fitur Gembok
-use Illuminate\Support\Facades\Log;
 use Carbon\Carbon;
+use Illuminate\Console\Command;
+use Illuminate\Support\Facades\Cache; // Wajib tambah ini buat fitur Gembok
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 
 class SendTaskReminders extends Command
 {
     protected $signature = 'baytasks:reminders';
+
     protected $description = 'Send Telegram task reminders, complex habits engine, and hourly pulse activity checkers';
 
     public function handle()
     {
         Log::info('[baytasks:reminders] START');
 
-        $telegram = new TelegramService();
+        $telegram = new TelegramService;
 
         // =========================================================
         // AMBIL DATA CHAT ID UTAMA
@@ -38,14 +38,14 @@ class SendTaskReminders extends Command
         // seperti morning brief.
         $izin = IzinNotifikasi::periksa('', true);
 
-        if (!$izin['boleh']) {
-            Log::info('[baytasks:reminders] SKIP: ' . $izin['alasan']);
+        if (! $izin['boleh']) {
+            Log::info('[baytasks:reminders] SKIP: '.$izin['alasan']);
 
             // $this->info(), BUKAN dump(): keluaran dump() tidak ikut terbaca
             // oleh Artisan::output(), sehingga alasan skip tidak sampai ke
             // halaman Setting saat command dipanggil dari sana. Dua-duanya
             // sama-sama muncul di worker_run.log.
-            $this->info('SKIP: ' . $izin['alasan']);
+            $this->info('SKIP: '.$izin['alasan']);
 
             return 0;
         }
@@ -68,13 +68,13 @@ class SendTaskReminders extends Command
         $intervalPulse = max(1, (int) AppSetting::ambil('notif.pulse.interval_minutes'));
         $pulseHidup = (bool) AppSetting::ambil('notif.pulse.enabled');
 
-        if ($pulseHidup && (int)date('i') % $intervalPulse === 0) {
+        if ($pulseHidup && (int) date('i') % $intervalPulse === 0) {
 
             // Kunci unik berdasarkan tahun, bulan, tanggal, jam, dan menit (misal: pulse_sent_202607210830)
-            $pulseKey = "pulse_sent_" . date('YmdHi');
+            $pulseKey = 'pulse_sent_'.date('YmdHi');
 
             // Cek apakah di menit ini notifikasi pulse sudah pernah dikirim
-            if (!Cache::has($pulseKey)) {
+            if (! Cache::has($pulseKey)) {
 
                 // Pasang gembok cache selama 2 menit (120 detik) agar tidak double send pada loop 30 detik berikutnya
                 Cache::put($pulseKey, true, 120);
@@ -85,14 +85,14 @@ class SendTaskReminders extends Command
                 // "sibuk". Dulu sesi nyangkut (mis. `leisure_dashboard_waiting`)
                 // membuat pulse ini di-skip tiap jam tanpa akhir, jadi pengingat
                 // ikut mati. Lihat TelegramSessionManager::MENIT_SESI_BASI.
-                if ((new \App\Telegram\Core\TelegramSessionManager())->sesiBasi($currentSession)) {
+                if ((new \App\Telegram\Core\TelegramSessionManager)->sesiBasi($currentSession)) {
                     dump("SESI BASI ({$currentSession->step}) -> dipulangkan ke idle, pulse tetap jalan.");
                     DB::table('telegram_sessions')->where('chat_id', $chatId)->update([
-                        'step'           => 'idle',
+                        'step' => 'idle',
                         'active_task_id' => null,
-                        'form_state'     => null,
-                        'context_data'   => null,
-                        'updated_at'     => now(),
+                        'form_state' => null,
+                        'context_data' => null,
+                        'updated_at' => now(),
                     ]);
                     $currentSession = DB::table('telegram_sessions')->where('chat_id', $chatId)->first();
                 }
@@ -113,12 +113,12 @@ class SendTaskReminders extends Command
                     $pulseMenu = [
                         'inline_keyboard' => [
                             [['text' => '💻 Kerja', 'callback_data' => 'pulse_kerja'], ['text' => '📖 Belajar', 'callback_data' => 'pulse_belajar']],
-                            [['text' => '☕ Santai', 'callback_data' => 'pulse_santai'], ['text' => '🌐 Lainnya', 'callback_data' => 'pulse_lainnya']]
-                        ]
+                            [['text' => '☕ Santai', 'callback_data' => 'pulse_santai'], ['text' => '🌐 Lainnya', 'callback_data' => 'pulse_lainnya']],
+                        ],
                     ];
 
-                    $telegram->sendMessage($chatId, "🔔 <b>Halo Bayu, saat ini Anda sedang melakukan aktivitas apa?</b>", [
-                        'reply_markup' => json_encode($pulseMenu)
+                    $telegram->sendMessage($chatId, '🔔 <b>Halo Bayu, saat ini Anda sedang melakukan aktivitas apa?</b>', [
+                        'reply_markup' => json_encode($pulseMenu),
                     ]);
 
                     DB::table('telegram_sessions')->updateOrInsert(
@@ -142,36 +142,36 @@ class SendTaskReminders extends Command
                 ->get()
             : collect();
 
-        Log::info('[baytasks:reminders] Task candidates dengan due_at & belum reminded: ' . $tasks->count());
+        Log::info('[baytasks:reminders] Task candidates dengan due_at & belum reminded: '.$tasks->count());
 
         foreach ($tasks as $task) {
             $due = strtotime($task->due_at);
             $diff = $due - $now;
 
             $send = false;
-            $statusText = "";
-            $cacheKey = "";
+            $statusText = '';
+            $cacheKey = '';
 
             // Cek Fase Waktu & Buat Kunci Gembok Unik
             if ($task->reminder === '10m' && $diff <= 600 && $diff > 60) {
-                $statusText = "⏰ <b>Pengingat Aktivitas (10 Menit Lagi)</b>";
+                $statusText = '⏰ <b>Pengingat Aktivitas (10 Menit Lagi)</b>';
                 $cacheKey = "task_10m_{$task->id}";
                 $send = true;
             } elseif (($task->reminder === '0m' || $task->reminder === '10m') && $diff <= 60 && $diff >= -60) {
-                $statusText = "🚨 <b>WAKTUNYA SEKARANG!</b>";
+                $statusText = '🚨 <b>WAKTUNYA SEKARANG!</b>';
                 $cacheKey = "task_0m_{$task->id}";
                 $send = true;
             } elseif ($task->reminder === '1h' && $diff <= 3600 && $diff > 600) {
-                $statusText = "⏳ <b>Pengingat Aktivitas (1 Jam Lagi)</b>";
+                $statusText = '⏳ <b>Pengingat Aktivitas (1 Jam Lagi)</b>';
                 $cacheKey = "task_1h_{$task->id}";
                 $send = true;
             } elseif ($task->reminder === '1d' && $diff <= 86400 && $diff > 3600) {
-                $statusText = "📅 <b>Pengingat Aktivitas (1 Hari Lagi)</b>";
+                $statusText = '📅 <b>Pengingat Aktivitas (1 Hari Lagi)</b>';
                 $cacheKey = "task_1d_{$task->id}";
                 $send = true;
             }
 
-            if (!$send) {
+            if (! $send) {
                 continue;
             }
 
@@ -187,30 +187,30 @@ class SendTaskReminders extends Command
 
             // =========================================================
 
-            $message = "{$statusText}\n\n" .
-                "• <b>Tugas:</b> {$task->title}\n" .
-                "• <b>Prioritas:</b> " . strtoupper($task->priority) . "\n" .
-                "• <b>Jadwal:</b> " . date('d M Y H:i', $due) . " WIB\n\n" .
-                "Apakah tugas ini sudah selesai Anda kerjakan?";
+            $message = "{$statusText}\n\n".
+                "• <b>Tugas:</b> {$task->title}\n".
+                '• <b>Prioritas:</b> '.strtoupper($task->priority)."\n".
+                '• <b>Jadwal:</b> '.date('d M Y H:i', $due)." WIB\n\n".
+                'Apakah tugas ini sudah selesai Anda kerjakan?';
 
             $replyMarkup = [
                 'inline_keyboard' => [
                     [
-                        ['text' => '✅ Sudah', 'callback_data' => 'task_done_' . $task->id],
-                        ['text' => '❌ Belum', 'callback_data' => 'task_notdone_' . $task->id]
-                    ]
-                ]
+                        ['text' => '✅ Sudah', 'callback_data' => 'task_done_'.$task->id],
+                        ['text' => '❌ Belum', 'callback_data' => 'task_notdone_'.$task->id],
+                    ],
+                ],
             ];
 
             $telegram->sendMessage($chatId, $message, [
-                'reply_markup' => json_encode($replyMarkup)
+                'reply_markup' => json_encode($replyMarkup),
             ]);
 
             // Jejak waktu untuk panel status di halaman Setting.
             AppSetting::catatStatus('status.task_reminders.last_sent_at');
 
             // Hanya tandai reminded = true di database jika ini adalah alarm terakhir
-            if ($statusText === "🚨 <b>WAKTUNYA SEKARANG!</b>") {
+            if ($statusText === '🚨 <b>WAKTUNYA SEKARANG!</b>') {
                 $task->update(['reminded' => true]);
             }
         }
@@ -224,7 +224,7 @@ class SendTaskReminders extends Command
         // MENGECUALIKAN semua habit yang belum pernah disentuh kolom archived-nya --
         // inilah akar kenapa reminder habit terasa "tidak pernah jalan". Anggap NULL
         // sama dengan belum diarsip di SEMUA query habit di bawah.
-        $notArchived = fn($q) => $q->where('archived', false)->orWhereNull('archived');
+        $notArchived = fn ($q) => $q->where('archived', false)->orWhereNull('archived');
 
         // Saklar "Reminder habit" di halaman Setting. Dimatikan = kedua daftar
         // habit di bawah kosong, jadi tidak ada notifikasi habit yang keluar
@@ -243,10 +243,10 @@ class SendTaskReminders extends Command
                 })->get()
             : collect();
 
-        Log::info('[baytasks:reminders] Habit kandidat "terlewat" (due_time sudah lewat, belum ada log hari ini): ' . $expiredHabits->count());
+        Log::info('[baytasks:reminders] Habit kandidat "terlewat" (due_time sudah lewat, belum ada log hari ini): '.$expiredHabits->count());
 
         foreach ($expiredHabits as $exHabit) {
-            $dueTimestamp = strtotime($todayStr . ' ' . $exHabit->due_time);
+            $dueTimestamp = strtotime($todayStr.' '.$exHabit->due_time);
             $diff = $dueTimestamp - $now;
 
             if ($diff <= 0 && $diff >= -60) {
@@ -256,17 +256,17 @@ class SendTaskReminders extends Command
                     ->whereDate('created_at', $todayStr)->count();
 
                 DB::table('habit_logs')->insert([
-                    'habit_id'     => $exHabit->id,
-                    'date'         => $todayStr,
-                    'completed'    => false,
+                    'habit_id' => $exHabit->id,
+                    'date' => $todayStr,
+                    'completed' => false,
                     'completed_at' => null,
-                    'notes'        => "Habit terlewat, user menunda habit selama {$totalSnoozeCount} kali.",
-                    'created_at'   => now(),
-                    'updated_at'   => now()
+                    'notes' => "Habit terlewat, user menunda habit selama {$totalSnoozeCount} kali.",
+                    'created_at' => now(),
+                    'updated_at' => now(),
                 ]);
 
                 $exHabit->update(['snooze_until' => null, 'streak' => 0]);
-                $telegram->sendMessage($chatId, "❌ <b>Habit Terlewat!</b>\nWaduh Bay, batas akhir pengerjaan <b>{$exHabit->emoji} {$exHabit->title}</b> sudah habis (Batas jam: " . Carbon::parse($exHabit->due_time)->format('H:i') . " WIB). Jangan menyerah, besok dicoba lagi! 💪🚀");
+                $telegram->sendMessage($chatId, "❌ <b>Habit Terlewat!</b>\nWaduh Bay, batas akhir pengerjaan <b>{$exHabit->emoji} {$exHabit->title}</b> sudah habis (Batas jam: ".Carbon::parse($exHabit->due_time)->format('H:i').' WIB). Jangan menyerah, besok dicoba lagi! 💪🚀');
             }
         }
         dump($todayStr);
@@ -287,16 +287,16 @@ class SendTaskReminders extends Command
                 })->get()
             : collect();
 
-        Log::info('[baytasks:reminders] Habit aktif (belum diarsip, belum ada log hari ini): ' . $activeHabits->count());
+        Log::info('[baytasks:reminders] Habit aktif (belum diarsip, belum ada log hari ini): '.$activeHabits->count());
 
         foreach ($activeHabits as $habit) {
             $send = false;
             $isSnoozed = false;
-            $cacheKey = ""; // Kunci Gembok
+            $cacheKey = ''; // Kunci Gembok
 
             // Uji jam pengingat utama (Toleransi 60 detik)
             if ($habit->reminder_time) {
-                $reminderTimestamp = strtotime($todayStr . ' ' . $habit->reminder_time);
+                $reminderTimestamp = strtotime($todayStr.' '.$habit->reminder_time);
                 $diffReminder = $reminderTimestamp - $now;
                 if ($diffReminder <= 60 && $diffReminder >= -60) {
                     $send = true;
@@ -307,7 +307,7 @@ class SendTaskReminders extends Command
 
             // Uji jam tunda (Toleransi 60 detik)
             if ($habit->snooze_until) {
-                $snoozeTimestamp = strtotime($todayStr . ' ' . $habit->snooze_until);
+                $snoozeTimestamp = strtotime($todayStr.' '.$habit->snooze_until);
                 $diffSnooze = $snoozeTimestamp - $now;
                 if ($diffSnooze <= 60 && $diffSnooze >= -60) {
                     $send = true;
@@ -317,7 +317,7 @@ class SendTaskReminders extends Command
                 }
             }
 
-            if (!$send) {
+            if (! $send) {
                 continue;
             }
 
@@ -333,7 +333,7 @@ class SendTaskReminders extends Command
             // =========================================================
 
             Log::info("[baytasks:reminders] Kirim reminder habit: {$habit->title}", ['habit_id' => $habit->id, 'snoozed' => $isSnoozed]);
-            dump("MATCH HABIT PROCESSOR TELEGRAM ACTIVED: " . $habit->title);
+            dump('MATCH HABIT PROCESSOR TELEGRAM ACTIVED: '.$habit->title);
 
             $dueLimit = $habit->due_time ? Carbon::parse($habit->due_time) : Carbon::parse('23:59:59');
 
@@ -341,26 +341,26 @@ class SendTaskReminders extends Command
                 $diff = Carbon::now('Asia/Jakarta')->diff($dueLimit);
                 $diffText = "{$diff->h} jam {$diff->i} menit";
 
-                $habitMessage = "⚠️ <b>Sudah 5 menit bay, mau sampai kapan nundanya?</b>\n\n" .
-                    "Kurang <b>{$diffText} lagi</b> sampai batas waktu pengerjaan.\n" .
+                $habitMessage = "⚠️ <b>Sudah 5 menit bay, mau sampai kapan nundanya?</b>\n\n".
+                    "Kurang <b>{$diffText} lagi</b> sampai batas waktu pengerjaan.\n".
                     "Yuk kerjain sekarang: {$habit->emoji} <b>{$habit->title}</b>!";
             } else {
                 $timeFormatted = Carbon::parse($habit->reminder_time)->format('H:i');
-                $habitMessage = "🔔 <b>Hai Bay, jam sudah menunjukkan pukul {$timeFormatted}.</b>\n\n" .
-                    "Jangan lupa {$habit->emoji} <b>{$habit->title}</b> " . ($habit->description ? "\"{$habit->description}\"" : "");
+                $habitMessage = "🔔 <b>Hai Bay, jam sudah menunjukkan pukul {$timeFormatted}.</b>\n\n".
+                    "Jangan lupa {$habit->emoji} <b>{$habit->title}</b> ".($habit->description ? "\"{$habit->description}\"" : '');
             }
 
             $habitMarkup = [
                 'inline_keyboard' => [
                     [
-                        ['text' => '✅ Tandai Selesai', 'callback_data' => 'habit_done_direct_' . $habit->id],
-                        ['text' => '⏳ Tunda 5 Menit', 'callback_data' => 'habit_snooze_5m_' . $habit->id]
-                    ]
-                ]
+                        ['text' => '✅ Tandai Selesai', 'callback_data' => 'habit_done_direct_'.$habit->id],
+                        ['text' => '⏳ Tunda 5 Menit', 'callback_data' => 'habit_snooze_5m_'.$habit->id],
+                    ],
+                ],
             ];
 
             $telegram->sendMessage($chatId, $habitMessage, [
-                'reply_markup' => json_encode($habitMarkup)
+                'reply_markup' => json_encode($habitMarkup),
             ]);
 
             // Jejak waktu untuk panel status di halaman Setting.

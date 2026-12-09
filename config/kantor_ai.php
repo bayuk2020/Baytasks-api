@@ -166,6 +166,31 @@ return [
 
     /*
     |----------------------------------------------------------------------
+    | CEO (FASE 3)
+    |----------------------------------------------------------------------
+    |
+    | `maks_putaran` adalah pagar dari perintah induk: satu tujuan paling
+    | banyak lima kali dipikirkan. Nilainya disalin ke `ai_goals.maks_putaran`
+    | waktu tujuan dibuat, jadi tujuan yang sudah jalan tidak ikut berubah
+    | kalau angka di sini diubah -- pagar sebuah tujuan tetap seperti waktu ia
+    | dimulai.
+    |
+    | `jeda_putaran_menit` mencegah CEO memanggil dirinya sendiri terus-menerus
+    | untuk membaca "langkahnya masih jalan". Thinking `deepseek-v4-pro` itu
+    | bagian termahal di kantor ini; menunggu setengah jam tidak merugikan
+    | pekerjaan yang baru dikirim semenit lalu.
+    |
+    | `laporan_jam` dan `laporan_menit` adalah jam laporan harian dalam WIB.
+    */
+    'ceo' => [
+        'maks_putaran' => (int) env('KANTOR_AI_CEO_MAKS_PUTARAN', 5),
+        'jeda_putaran_menit' => (int) env('KANTOR_AI_CEO_JEDA_MENIT', 30),
+        'laporan_jam' => 7,
+        'laporan_menit' => 0,
+    ],
+
+    /*
+    |----------------------------------------------------------------------
     | Telegram untuk notifikasi Kantor AI
     |----------------------------------------------------------------------
     |

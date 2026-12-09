@@ -2,24 +2,27 @@
 
 namespace App\Console\Commands;
 
-use Illuminate\Console\Command;
-use Illuminate\Support\Facades\Http;
-use App\Services\TelegramService;
 use App\Models\TelegramSetting;
+use App\Services\TelegramService;
+use Illuminate\Console\Command;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Http;
 
 class CheckSystemHealth extends Command
 {
     protected $signature = 'baytasks:healthcheck';
+
     protected $description = 'Monitor Local Laravel & Cloudflare Tunnel availability';
 
     public function handle()
     {
         $setting = TelegramSetting::first();
-        if (!$setting || !$setting->chat_id) return 1;
+        if (! $setting || ! $setting->chat_id) {
+            return 1;
+        }
 
         $chatId = $setting->chat_id;
-        $telegram = new TelegramService();
+        $telegram = new TelegramService;
 
         // 1. CEK SERVER LOKAL (php artisan serve)
         $localStatus = false;
@@ -40,14 +43,14 @@ class CheckSystemHealth extends Command
         }
 
         // 3. LOGIKA NOTIFIKASI TELEGRAM (Gunakan Cache agar tidak spam saat down)
-        if (!$localStatus || !$tunnelStatus) {
-            $cacheKey = "healthcheck_alert_sent";
+        if (! $localStatus || ! $tunnelStatus) {
+            $cacheKey = 'healthcheck_alert_sent';
 
-            if (!Cache::has($cacheKey)) {
+            if (! Cache::has($cacheKey)) {
                 $msg = "🚨 <b>SYSTEM ALERT: SERVICES DOWN!</b>\n\n";
-                $msg .= "• Laravel Local (Port 8000): " . ($localStatus ? "✅ ONLINE" : "❌ <b>OFFLINE/REFUSED</b>") . "\n";
-                $msg .= "• Cloudflare Tunnel (api.kabyra.my.id): " . ($tunnelStatus ? "✅ ONLINE" : "❌ <b>OFFLINE/UNREACHABLE</b>") . "\n\n";
-                $msg .= "⚠️ <i>Mohon cek server Laragon/Tunnel di PC kamu kawan!</i>";
+                $msg .= '• Laravel Local (Port 8000): '.($localStatus ? '✅ ONLINE' : '❌ <b>OFFLINE/REFUSED</b>')."\n";
+                $msg .= '• Cloudflare Tunnel (api.kabyra.my.id): '.($tunnelStatus ? '✅ ONLINE' : '❌ <b>OFFLINE/UNREACHABLE</b>')."\n\n";
+                $msg .= '⚠️ <i>Mohon cek server Laragon/Tunnel di PC kamu kawan!</i>';
 
                 $telegram->sendMessage($chatId, $msg);
 
@@ -56,7 +59,7 @@ class CheckSystemHealth extends Command
             }
         } else {
             // Jika sudah kembali normal, hapus pengunci alert
-            Cache::forget("healthcheck_alert_sent");
+            Cache::forget('healthcheck_alert_sent');
         }
 
         return 0;

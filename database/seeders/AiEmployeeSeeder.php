@@ -85,6 +85,76 @@ class AiEmployeeSeeder extends Seeder
                 'is_active' => false,
                 'daily_job_limit' => 50,
             ],
+            [
+                // FASE 3. Satu-satunya karyawan yang memakai `deepseek-v4-pro`
+                // dengan thinking NYALA, dan satu-satunya yang batas waktunya
+                // 300 detik -- keduanya dari perintah induk.
+                'code' => 'ceo',
+                'name' => 'CEO',
+                'role' => 'Memecah tujuan jadi langkah untuk karyawan lain, memantau, lalu menilai',
+                'system_prompt' => \App\Services\KantorAi\SkemaCeo::systemPrompt(),
+                'model_primary' => 'deepseek-v4-pro',
+                'model_fallback' => 'openai/gpt-oss-120b',
+                'model_settings' => [
+                    // Rantai pendek dan sengaja: `deepseek-v4-pro` lalu satu
+                    // cadangan gratis ber-API OpenAI. Entri Gemini tidak ada
+                    // di sini karena jalur percakapan-bertools hanya bisa API
+                    // OpenAI -- bentuk tools Gemini lain (lihat D-069).
+                    'rantai' => ['deepseek-v4-pro', 'openai/gpt-oss-120b'],
+                    'thinking' => true,
+                    // 300 detik untuk CEO, bukan 45: perencanaan termasuk
+                    // pekerjaan batch, tidak ada yang menunggu di ujung lain.
+                    'batas_total' => 300,
+                    'batas_panggilan' => 120,
+                    'temperature' => 0.2,
+                ],
+                'tools' => [
+                    // Menulis pekerjaan untuk orang lain. Diperiksa di
+                    // Dispatcher::serahTerima, bukan di prompt.
+                    'serah_terima',
+                    // Tool BACA yang boleh dipanggil model di tengah berpikir.
+                    'baca_baytasks',
+                ],
+                // CEO tidak punya aksi keluar: ia tidak memposting dan tidak
+                // mengirim pesan ke siapa pun selain laporan ke Bayu.
+                'requires_approval' => false,
+                'is_active' => true,
+                // Rendah dengan sengaja. Satu putaran CEO berpikir bisa
+                // ratusan kali lebih mahal daripada satu job Sekretaris, dan
+                // anggarannya $0,15 sehari.
+                'daily_job_limit' => 20,
+            ],
+            [
+                // FASE 4, dibuat nonaktif SEKARANG supaya rencana CEO di FASE 3
+                // bisa menyebut kode yang memang ada. Langkah untuk karyawan
+                // nonaktif berstatus `menunggu`, bukan gagal, dan dikirim
+                // sendiri begitu barisnya diaktifkan.
+                'code' => 'designer',
+                'name' => 'Designer',
+                'role' => 'Membuat draf konten dan aset visual (Fase 4)',
+                'system_prompt' => 'Nonaktif sampai Fase 4.',
+                'model_primary' => 'deepseek-flash',
+                'model_fallback' => 'gemini-3.5-flash-lite',
+                'tools' => [],
+                'requires_approval' => false,
+                'is_active' => false,
+                'daily_job_limit' => 50,
+            ],
+            [
+                'code' => 'publisher',
+                'name' => 'Publisher',
+                'role' => 'Menyiapkan dan memposting konten; semua aksi keluar lewat approval (Fase 4)',
+                'system_prompt' => 'Nonaktif sampai Fase 4.',
+                'model_primary' => 'deepseek-flash',
+                'model_fallback' => 'gemini-3.5-flash-lite',
+                'tools' => [],
+                // Publisher memposting. Aksi keluar WAJIB lewat approval
+                // (aturan keras #7), jadi ini `true` sejak barisnya dibuat --
+                // bukan nanti waktu FASE 4 sibuk.
+                'requires_approval' => true,
+                'is_active' => false,
+                'daily_job_limit' => 50,
+            ],
         ];
 
         foreach ($karyawan as $data) {
@@ -103,8 +173,49 @@ class AiEmployeeSeeder extends Seeder
 
         $this->perbaikiModelUsang();
         $this->perbaikiPromptUsang();
+        $this->perbaikiPromptCeo();
         $this->perbaikiPengaturanModel();
         $this->perbaikiAlat();
+    }
+
+    /**
+     * Prompt CEO, untuk baris yang sudah ada (FASE 3).
+     *
+     * Pembandingnya nomor versi di baris terakhir prompt, sama seperti
+     * Sekretaris, dan isi lamanya disalin ke storage lebih dulu supaya
+     * suntingan tangan Bayu tidak hilang tanpa jejak.
+     */
+    private function perbaikiPromptCeo(): void
+    {
+        $employee = AiEmployee::where('code', 'ceo')->first();
+
+        if (! $employee) {
+            return;
+        }
+
+        $lama = (string) $employee->system_prompt;
+        $versiLama = preg_match('/VERSI-PROMPT:\s*(\d+)/', $lama, $m) ? (int) $m[1] : 0;
+        $versiBaru = \App\Services\KantorAi\SkemaCeo::VERSI_PROMPT;
+
+        if ($versiLama >= $versiBaru) {
+            $this->command->line("  = prompt ceo sudah versi {$versiLama}, tidak disentuh");
+
+            return;
+        }
+
+        $folder = storage_path('app/kantor-ai');
+
+        if (! is_dir($folder)) {
+            mkdir($folder, 0775, true);
+        }
+
+        $salinan = $folder.'/prompt-ceo-lama-'.date('Ymd-His').'.txt';
+        file_put_contents($salinan, $lama);
+
+        $employee->update(['system_prompt' => \App\Services\KantorAi\SkemaCeo::systemPrompt()]);
+
+        $this->command->info("  ~ prompt ceo: versi {$versiLama} -> {$versiBaru}");
+        $this->command->line("    salinan lama: {$salinan}");
     }
 
     /**

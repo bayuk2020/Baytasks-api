@@ -45,6 +45,7 @@ use App\Http\Controllers\Api\N8n\LlmController as N8nLlmController;
 use App\Http\Controllers\Api\N8n\GerbangController;
 use App\Http\Controllers\Api\KantorAi\ApprovalController as KantorAiApprovalController;
 use App\Http\Controllers\Api\KantorAi\PapanController as KantorAiPapanController;
+use App\Http\Controllers\Api\KantorAi\TujuanController as KantorAiTujuanController;
 
 /*
 |--------------------------------------------------------------------------
@@ -340,4 +341,9 @@ Route::prefix('kantor-ai')->group(function () {
     Route::get('approvals', [KantorAiApprovalController::class, 'index']);
     Route::get('approvals/{id}', [KantorAiApprovalController::class, 'show']);
     Route::post('approvals/{id}/putuskan', [KantorAiApprovalController::class, 'putuskan']);
+
+    // FASE 3: tujuan CEO. Ada di HTTP karena bot CEO belum punya token (C1).
+    Route::get('tujuan', [KantorAiTujuanController::class, 'index']);
+    Route::post('tujuan', [KantorAiTujuanController::class, 'store']);
+    Route::post('tujuan/{id}/putaran', [KantorAiTujuanController::class, 'putaran']);
 });

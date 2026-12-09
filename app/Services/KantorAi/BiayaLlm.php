@@ -45,6 +45,42 @@ class BiayaLlm
     }
 
     /**
+     * Kapan jam off-peak berikutnya mulai (FASE 3).
+     *
+     * Dipakai untuk menggeser perencanaan CEO yang tidak mendesak: di
+     * off-peak harganya setengah, dan `deepseek-v4-pro` dengan thinking nyala
+     * adalah satu-satunya tempat di kantor ini yang selisihnya terasa.
+     *
+     * Kalau sekarang sudah off-peak, yang dikembalikan adalah sekarang --
+     * jadi pemanggilnya tidak perlu memeriksa dua kali.
+     *
+     * Dihitung per jam, bukan per menit: batas jendela peak DeepSeek memang
+     * jatuh di jam bulat UTC, jadi tidak ada ketelitian yang hilang.
+     */
+    public function berikutnyaOffPeak(?int $ts = null): int
+    {
+        $ts ??= time();
+
+        if (! $this->peak($ts)) {
+            return $ts;
+        }
+
+        // Awal jam berikutnya, lalu maju jam demi jam. Paling jauh 24 jam:
+        // akhir pekan seluruhnya off-peak, jadi tidak mungkin tidak ketemu.
+        $jam = (int) (floor($ts / 3600) * 3600) + 3600;
+
+        for ($i = 0; $i < 24; $i++) {
+            if (! $this->peak($jam)) {
+                return $jam;
+            }
+
+            $jam += 3600;
+        }
+
+        return $jam;
+    }
+
+    /**
      * Biaya satu panggilan, dolar.
      *
      * Model yang tidak ada di tabel tarif menghasilkan 0.0. Itu BUKAN klaim

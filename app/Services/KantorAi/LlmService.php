@@ -157,6 +157,335 @@ class LlmService
     }
 
     /**
+     * Panggilan BERGILIRAN dengan tools, untuk CEO (FASE 3).
+     *
+     * Bedanya dengan `jalankan()`: di sini model boleh memanggil tool baca
+     * lebih dulu, hasilnya dikembalikan, lalu model menjawab. Satu "giliran"
+     * = satu permintaan HTTP; `$maksTool` membatasi berapa kali tool boleh
+     * dipanggil dalam satu panggilan supaya tidak ada lingkaran tak habis.
+     *
+     * Dua hal yang diukur dulu, bukan ditebak (uji 9 Des 2026, D-069):
+     *
+     * - `reasoning_content` DIKIRIM BALIK di tiap pesan assistant. Dokumentasi
+     *   DeepSeek menyebut itu WAJIB untuk permintaan yang membawa `tools`, dan
+     *   400 kalau tidak. Pengukuran hari ini sebetulnya 200 di dua-duanya --
+     *   dibuang pun jalan. Yang dipakai tetap yang sesuai dokumentasi: kalau
+     *   nanti pemeriksaannya diperketat di sisi DeepSeek, kode ini tidak
+     *   ikut rusak. Inilah bentuk bug `thoughtSignature` Gemini yang diminta
+     *   jangan terulang.
+     * - `response_format: json_object` TIDAK dikirim bersama `tools`.
+     *   Bentuk JSON-nya dijaga system_prompt plus SkemaCeo::periksa().
+     *
+     * Rantai model dibatasi provider ber-API OpenAI. Entri Gemini dilewati
+     * dengan catatan di jejak: bentuk tools-nya lain, dan menerjemahkannya
+     * hanya untuk jalur cadangan CEO belum dibutuhkan sampai ada buktinya.
+     *
+     * @param  array<int, array<string, mixed>>  $tools
+     * @param  callable(string, array): string  $jalankanTool  nama tool + argumen -> hasil (string)
+     * @return array{ok: bool, json: ?array, mentah: string, model: string, provider: string, tok: array, biaya: float, tarif: string, ms: int, percobaan: int, giliran: int, tool_dipakai: array<int, string>, jejak: array, error: string}
+     */
+    public function percakapan(
+        AiEmployee $karyawan,
+        string $isiPengguna,
+        array $tools,
+        callable $jalankanTool,
+        ?string $modelPaksa = null,
+        int $maksTool = 3,
+    ): array {
+        $set = (array) ($karyawan->model_settings ?? []);
+
+        $batasTotal = (int) ($set['batas_total'] ?? config('kantor_ai.batas.total', 45));
+        $batasPanggilan = (int) ($set['batas_panggilan'] ?? config('kantor_ai.batas.panggilan', 20));
+        $thinking = (bool) ($set['thinking'] ?? false);
+        $suhu = array_key_exists('temperature', $set) ? (float) $set['temperature'] : 0.0;
+
+        $this->deadline = microtime(true) + $batasTotal;
+
+        $budgetHabis = $this->budget->habis();
+
+        if ($budgetHabis) {
+            $this->budget->beriTahuSekali();
+        }
+
+        $rantai = $this->rantai($karyawan, $modelPaksa, $budgetHabis);
+
+        if ($rantai === []) {
+            return $this->gagalPercakapan($this->gagal('rantai model kosong', []));
+        }
+
+        $jejak = [];
+        $percobaan = 0;
+
+        foreach ($rantai as [$model, $provider]) {
+            $cfg = (array) config('kantor_ai.provider.'.$provider, []);
+
+            if ($cfg === []) {
+                $jejak[] = ['model' => $model, 'provider' => $provider, 'error' => 'provider tidak dikenal'];
+
+                continue;
+            }
+
+            if (($cfg['api'] ?? '') !== 'openai') {
+                $jejak[] = ['model' => $model, 'provider' => $provider, 'error' => 'percakapan tools hanya untuk API OpenAI'];
+
+                continue;
+            }
+
+            $keys = $this->kunci($cfg);
+
+            if ($keys === []) {
+                $jejak[] = ['model' => $model, 'provider' => $provider, 'error' => 'key kosong'];
+
+                continue;
+            }
+
+            foreach (array_slice($keys, 0, 2) as $i => $key) {
+                if ($this->sisaWaktu() < 5) {
+                    $jejak[] = ['model' => $model, 'provider' => $provider, 'error' => 'waktu total habis'];
+
+                    return $this->gagalPercakapan($this->gagal('waktu total habis sebelum ada provider yang menjawab', $jejak, $percobaan));
+                }
+
+                $percobaan++;
+
+                $r = $this->giliranOpenAi(
+                    $cfg, $key, $model, (string) $karyawan->system_prompt, $isiPengguna,
+                    $tools, $jalankanTool, $suhu, $batasPanggilan, $thinking, $maksTool,
+                );
+
+                $jejak[] = [
+                    'model' => $model,
+                    'provider' => $provider,
+                    'key' => $i + 1,
+                    'http' => $r['http'],
+                    'ms' => $r['ms'],
+                    'giliran' => $r['giliran'],
+                    'error' => $r['error'],
+                ];
+
+                if (! $r['ok']) {
+                    continue;
+                }
+
+                $peak = $this->biaya->peak();
+
+                return [
+                    'ok' => true,
+                    'json' => $r['json'],
+                    'mentah' => $r['mentah'],
+                    'model' => $model,
+                    'provider' => $provider,
+                    'tok' => $r['tok'],
+                    'biaya' => $this->biaya->hitung($model, $r['tok'], $peak),
+                    'tarif' => $peak ? 'peak' : 'off-peak',
+                    'ms' => $r['ms'],
+                    'percobaan' => $percobaan,
+                    'giliran' => $r['giliran'],
+                    'tool_dipakai' => $r['tool_dipakai'],
+                    'jejak' => $jejak,
+                    'error' => '',
+                ];
+            }
+        }
+
+        return $this->gagalPercakapan($this->gagal('seluruh rantai provider gagal', $jejak, $percobaan));
+    }
+
+    /** @param  array<string, mixed>  $g */
+    private function gagalPercakapan(array $g): array
+    {
+        return $g + ['giliran' => 0, 'tool_dipakai' => []];
+    }
+
+    /**
+     * Satu panggilan penuh: giliran pertama, tool kalau diminta, lalu jawaban.
+     *
+     * Token dari SEMUA giliran dijumlahkan. Kalau hanya giliran terakhir yang
+     * dihitung, biaya CEO tampak jauh lebih murah daripada yang ditagih --
+     * justru di karyawan yang paling mahal.
+     *
+     * @param  array<int, array<string, mixed>>  $tools
+     * @param  callable(string, array): string  $jalankanTool
+     */
+    private function giliranOpenAi(
+        array $cfg,
+        string $key,
+        string $model,
+        string $sistem,
+        string $isi,
+        array $tools,
+        callable $jalankanTool,
+        float $suhu,
+        int $batasPanggilan,
+        bool $thinking,
+        int $maksTool,
+    ): array {
+        // Statis dulu, dinamis belakangan: urutan inilah yang membuat prefix
+        // promptnya bisa dipakai ulang context cache provider.
+        $messages = [
+            ['role' => 'system', 'content' => $sistem],
+            ['role' => 'user', 'content' => $isi],
+        ];
+
+        $tok = ['masuk' => 0, 'hit' => 0, 'miss' => 0, 'out' => 0, 'thinking' => 0];
+        $msTotal = 0;
+        $giliran = 0;
+        $dipakai = [];
+
+        // +1 karena giliran terakhir adalah jawabannya, bukan pemanggilan tool.
+        for ($putaran = 0; $putaran <= $maksTool; $putaran++) {
+            $muatan = [
+                'model' => $model,
+                'messages' => $messages,
+                'temperature' => $suhu,
+                'stream' => false,
+                'max_tokens' => 4096,
+            ];
+
+            if ($tools !== []) {
+                $muatan['tools'] = $tools;
+            }
+
+            if ($cfg['dukung_thinking'] ?? false) {
+                $muatan['thinking'] = [
+                    'type' => $thinking
+                        ? (string) ($cfg['thinking_nyala'] ?? 'enabled')
+                        : (string) ($cfg['thinking_mati'] ?? 'disabled'),
+                ];
+            }
+
+            $body = json_encode($muatan, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+
+            $r = $this->kirim((string) $cfg['url'], $body, ['Authorization: Bearer '.$key], $batasPanggilan);
+
+            $giliran++;
+            $msTotal += (int) ($r['ms'] ?? 0);
+
+            if (! $r['ok']) {
+                return $r + ['giliran' => $giliran, 'tool_dipakai' => $dipakai];
+            }
+
+            $u = (array) ($r['data']['usage'] ?? []);
+            $masuk = (int) ($u['prompt_tokens'] ?? 0);
+            $hit = (int) ($u['prompt_cache_hit_tokens'] ?? ($u['prompt_tokens_details']['cached_tokens'] ?? 0));
+
+            $tok['masuk'] += $masuk;
+            $tok['hit'] += $hit;
+            $tok['miss'] += isset($u['prompt_cache_miss_tokens'])
+                ? (int) $u['prompt_cache_miss_tokens']
+                : max(0, $masuk - $hit);
+            $tok['out'] += (int) ($u['completion_tokens'] ?? 0);
+            $tok['thinking'] += (int) ($u['completion_tokens_details']['reasoning_tokens'] ?? 0);
+
+            $pesan = (array) ($r['data']['choices'][0]['message'] ?? []);
+            $toolCalls = (array) ($pesan['tool_calls'] ?? []);
+
+            if ($toolCalls === []) {
+                $mentah = (string) ($pesan['content'] ?? '');
+
+                return [
+                    'ok' => true,
+                    'json' => $this->bacaJson($mentah),
+                    'mentah' => $mentah,
+                    'http' => 200,
+                    'ms' => $msTotal,
+                    'error' => '',
+                    'tok' => $tok,
+                    'giliran' => $giliran,
+                    'tool_dipakai' => $dipakai,
+                ];
+            }
+
+            if ($putaran === $maksTool) {
+                return [
+                    'ok' => false,
+                    'json' => null,
+                    'mentah' => '',
+                    'http' => 200,
+                    'ms' => $msTotal,
+                    'error' => 'model masih memanggil tool setelah '.$maksTool.' putaran',
+                    'tok' => $tok,
+                    'giliran' => $giliran,
+                    'tool_dipakai' => $dipakai,
+                ];
+            }
+
+            // Pesan assistant dikembalikan UTUH, `reasoning_content` termasuk
+            // -- dokumentasi DeepSeek mewajibkannya untuk permintaan bertools.
+            $messages[] = array_filter([
+                'role' => 'assistant',
+                'content' => $pesan['content'] ?? '',
+                'reasoning_content' => $pesan['reasoning_content'] ?? null,
+                'tool_calls' => $toolCalls,
+            ], fn ($v) => $v !== null);
+
+            foreach ($toolCalls as $tc) {
+                $nama = (string) ($tc['function']['name'] ?? '');
+                $arg = json_decode((string) ($tc['function']['arguments'] ?? '{}'), true);
+                $dipakai[] = $nama;
+
+                try {
+                    $hasil = (string) $jalankanTool($nama, is_array($arg) ? $arg : []);
+                } catch (\Throwable $e) {
+                    // Tool yang meledak tidak menggagalkan seluruh panggilan:
+                    // modelnya diberi tahu, lalu diminta menjawab tanpa itu.
+                    $hasil = 'tool gagal: '.mb_substr($e->getMessage(), 0, 200);
+                }
+
+                $messages[] = [
+                    'role' => 'tool',
+                    'tool_call_id' => (string) ($tc['id'] ?? ''),
+                    'content' => mb_substr($hasil, 0, 4000),
+                ];
+            }
+        }
+
+        return [
+            'ok' => false,
+            'json' => null,
+            'mentah' => '',
+            'http' => 200,
+            'ms' => $msTotal,
+            'error' => 'putaran tool habis tanpa jawaban',
+            'tok' => $tok,
+            'giliran' => $giliran,
+            'tool_dipakai' => $dipakai,
+        ];
+    }
+
+    /**
+     * JSON dari jawaban model, tahan pagar kode.
+     *
+     * Tanpa `response_format` -- yang tidak dikirim bersama `tools` -- model
+     * kadang membungkus jawabannya dengan ```json. Satu baris pembersih di
+     * sini lebih murah daripada satu putaran koreksi.
+     */
+    private function bacaJson(string $mentah): ?array
+    {
+        $t = trim($mentah);
+
+        if (str_starts_with($t, '```')) {
+            $t = preg_replace('/^```[a-z]*\s*/i', '', $t);
+            $t = preg_replace('/\s*```$/', '', (string) $t);
+        }
+
+        $j = json_decode((string) $t, true);
+
+        if (is_array($j)) {
+            return $j;
+        }
+
+        // Jawaban berisi kalimat sebelum atau sesudah objeknya.
+        if (preg_match('/\{.*\}/s', (string) $t, $m)) {
+            $j = json_decode($m[0], true);
+
+            return is_array($j) ? $j : null;
+        }
+
+        return null;
+    }
+
+    /**
      * Rantai model untuk karyawan ini, sudah berpasangan dengan providernya.
      *
      * @return array<int, array{0: string, 1: string}>

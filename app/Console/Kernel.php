@@ -171,6 +171,65 @@ class Kernel extends ConsoleKernel
             ->appendOutputTo(storage_path('logs/kantor_ai.log'));
 
         /**
+         * FASE 3 -- satu putaran CEO untuk tujuan yang sudah waktunya,
+         * tiap 15 menit.
+         *
+         * Lebih jarang daripada dispatcher job dengan sengaja: satu putaran
+         * CEO memakai `deepseek-v4-pro` dengan thinking nyala, dan yang
+         * menahan jadwal sebenarnya adalah `ai_goals.scheduled_at` (30 menit
+         * antar putaran, atau geseran ke jam off-peak). Yang ini cuma
+         * pemeriksa; memeriksa lebih sering tidak mempercepat apa pun.
+         *
+         * Pagar putaran ada di SQL (`putaran < maks_putaran` ikut di dalam
+         * UPDATE klaim), jadi `withoutOverlapping()` bukan satu-satunya yang
+         * menjaga -- sama seperti dispatcher job.
+         */
+        $schedule
+            ->call(function () {
+                try {
+                    $ceo = app(\App\Services\KantorAi\Ceo::class);
+
+                    foreach ($ceo->siapJalan(3) as $id) {
+                        $ceo->putaran($id);
+                    }
+                } catch (\Throwable $e) {
+                    \Illuminate\Support\Facades\Log::channel('stack')->error(
+                        'Putaran CEO gagal: '.$e->getMessage(),
+                        ['file' => $e->getFile(), 'line' => $e->getLine()]
+                    );
+                    throw $e;
+                }
+            })->name('kantor-ai-ceo-putaran')
+            ->everyFifteenMinutes()
+            ->timezone('Asia/Jakarta')
+            ->withoutOverlapping()
+            ->appendOutputTo(storage_path('logs/kantor_ai.log'));
+
+        /**
+         * FASE 3 -- laporan harian, 07.00 WIB.
+         *
+         * Tidak memanggil LLM sama sekali (lihat LaporanHarian): laporan pagi
+         * paling dibutuhkan justru ketika ada yang rusak, dan yang rusak bisa
+         * jadi kuota LLM-nya sendiri.
+         */
+        $schedule
+            ->call(function () {
+                try {
+                    app(\App\Services\KantorAi\LaporanHarian::class)->kirim();
+                } catch (\Throwable $e) {
+                    \Illuminate\Support\Facades\Log::channel('stack')->error(
+                        'Laporan harian Kantor AI gagal: '.$e->getMessage(),
+                        ['file' => $e->getFile(), 'line' => $e->getLine()]
+                    );
+                    throw $e;
+                }
+            })->name('kantor-ai-laporan-harian')
+            ->dailyAt('07:00')
+            ->timezone('Asia/Jakarta')
+            ->withoutOverlapping()
+            ->appendOutputTo(storage_path('logs/kantor_ai.log'));
+
+        /**
          * FASE 1 -- cek saldo DeepSeek sekali sehari, 07.05 WIB.
          *
          * Lima menit sesudah laporan harian supaya dua notifikasi tidak

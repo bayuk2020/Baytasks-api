@@ -172,6 +172,26 @@ class Ceo
         $karyawanLain = $this->kodeKaryawanLain();
         $kodeSah = array_keys($karyawanLain);
 
+        // Batas harian CEO diperiksa DI SINI, dan ini bukan hiasan: satu
+        // putaran CEO memakai `deepseek-v4-pro` dengan thinking nyala, dan
+        // bisa ratusan kali lebih mahal daripada satu job Sekretaris.
+        if ($ceo->limitTercapai()) {
+            $goal->update([
+                'status' => AiGoal::STATUS_JALAN,
+                'error' => 'batas job harian CEO tercapai ('.$ceo->daily_job_limit.')',
+                'scheduled_at' => WaktuKantorAi::untukDatabase(
+                    WaktuKantorAi::sekarang()->addDay()->startOfDay()
+                ),
+            ]);
+
+            return [
+                'ok' => false,
+                'aksi' => '',
+                'alasan' => 'batas job harian CEO tercapai',
+                'goal' => $goal->fresh(),
+            ];
+        }
+
         // Tool hanya DITAWARKAN kalau karyawannya memang memegangnya. Alat
         // yang dicabut dari `ai_employees.tools` harus hilang dari daftar
         // tool, bukan ditawarkan lalu ditolak waktu dipanggil -- model yang
@@ -186,6 +206,8 @@ class Ceo
         );
 
         if (! $r['ok']) {
+            $this->catatPanggilan($goal, $ceo, $r, AiJob::STATUS_FAILED, (string) $r['error']);
+
             $goal->update([
                 'status' => AiGoal::STATUS_JALAN,
                 'error' => mb_substr((string) $r['error'], 0, 1000),
@@ -199,6 +221,8 @@ class Ceo
         $hasil = SkemaCeo::periksa($r['json'], $kodeSah);
 
         if (! $hasil['ok']) {
+            $this->catatPanggilan($goal, $ceo, $r, AiJob::STATUS_FAILED, $hasil['alasan']);
+
             $goal->update([
                 'status' => AiGoal::STATUS_JALAN,
                 'error' => mb_substr($hasil['alasan'], 0, 1000),
@@ -207,7 +231,76 @@ class Ceo
             return ['ok' => false, 'aksi' => '', 'alasan' => $hasil['alasan'], 'goal' => $goal->fresh()];
         }
 
+        $this->catatPanggilan($goal, $ceo, $r, AiJob::STATUS_DONE, '', $hasil);
+
         return $this->terapkan($goal, $ceo, $hasil, $r);
+    }
+
+    /**
+     * Catat satu putaran CEO sebagai baris `ai_jobs`.
+     *
+     * Ini bukan pembukuan ganda, ini yang membuat tiga hal bekerja sama
+     * sekali. Diukur 9 Des 2026: dua putaran CEO menghabiskan $0,0096,
+     * sementara papan Kantor AI menampilkan $0,000752 — karena
+     * `BudgetLlm::terpakai()` menjumlahkan `ai_jobs.cost_usd`, dan putaran
+     * CEO bukan job. Akibatnya anggaran harian $0,15 **tidak mengikat
+     * satu-satunya karyawan yang memakai model berbayar dengan thinking
+     * nyala**, dan `daily_job_limit` CEO cuma hiasan.
+     *
+     * Jadi putaran CEO ditulis sebagai job: satu sumber untuk biaya,
+     * anggaran, batas harian, dan angka cache — tanpa logika yang disalin.
+     * `source` = `ceo-putaran` supaya tetap bisa dipisahkan dari pekerjaan
+     * karyawan biasa.
+     *
+     * @param  array<string, mixed>  $r  keluaran LlmService::percakapan
+     * @param  array<string, mixed>|null  $hasil  keluaran SkemaCeo::periksa, kalau sudah ada
+     */
+    private function catatPanggilan(
+        AiGoal $goal,
+        AiEmployee $ceo,
+        array $r,
+        string $status,
+        string $error = '',
+        ?array $hasil = null,
+    ): AiJob {
+        $tok = (array) ($r['tok'] ?? []);
+        $sekarang = WaktuKantorAi::untukDatabase(WaktuKantorAi::sekarang());
+
+        return AiJob::create([
+            'employee_id' => $ceo->id,
+            'source' => 'ceo-putaran',
+            'status' => $status,
+            'input' => [
+                'rute' => 'ceo-putaran',
+                'goal_id' => $goal->id,
+                'putaran' => $goal->putaran,
+                // `pesan` supaya terbaca di antrian job halaman Kantor AI,
+                // yang membaca kunci itu.
+                'pesan' => mb_substr((string) $goal->tujuan, 0, 500),
+            ],
+            'output' => $hasil === null ? null : [
+                'aksi' => $hasil['aksi'],
+                'ringkas' => $hasil['ringkas'],
+                'langkah' => count($hasil['langkah']),
+                'dipotong' => $hasil['dipotong'],
+                // Dibaca `PapanController::ringkasOutput()` dan ringkasan CEO.
+                'type' => 'tujuan',
+                'title' => mb_substr($hasil['ringkas'], 0, 120),
+            ],
+            'model_used' => (string) ($r['model'] ?? ''),
+            'provider_used' => (string) ($r['provider'] ?? ''),
+            'tokens_in' => (int) ($tok['masuk'] ?? 0),
+            'tokens_cache_hit' => (int) ($tok['hit'] ?? 0),
+            'tokens_cache_miss' => (int) ($tok['miss'] ?? 0),
+            'tokens_out' => (int) ($tok['out'] ?? 0),
+            'cost_usd' => (float) ($r['biaya'] ?? 0),
+            'tarif' => (string) ($r['tarif'] ?? ''),
+            'percobaan' => (int) ($r['percobaan'] ?? 0),
+            'durasi_ms' => (int) ($r['ms'] ?? 0),
+            'error' => $error !== '' ? mb_substr($error, 0, 1000) : null,
+            'started_at' => $sekarang,
+            'finished_at' => $sekarang,
+        ]);
     }
 
     /**

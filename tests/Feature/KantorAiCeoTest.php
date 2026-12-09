@@ -8,6 +8,7 @@ use App\Models\AiGoalStep;
 use App\Models\AiJob;
 use App\Services\KantorAi\Alat;
 use App\Services\KantorAi\BiayaLlm;
+use App\Services\KantorAi\BudgetLlm;
 use App\Services\KantorAi\Ceo;
 use App\Services\KantorAi\LaporanHarian;
 use App\Services\KantorAi\LlmService;
@@ -388,6 +389,85 @@ class KantorAiCeoTest extends TestCase
 
         $this->assertSame(AiGoalStep::STATUS_DIKIRIM, $step->fresh()->status);
         $this->assertNotNull($step->fresh()->job_id);
+    }
+
+    // =================================================================
+    // Biaya dan batas harian
+    // =================================================================
+
+    public function test_putaran_ceo_tercatat_sebagai_job_jadi_anggaran_melihatnya(): void
+    {
+        // Tanpa ini anggaran harian tidak mengikat CEO sama sekali: putaran
+        // CEO bukan `ai_jobs`, dan `BudgetLlm::terpakai()` menjumlahkan
+        // `ai_jobs.cost_usd`. Diukur: dua putaran $0,0096, papan $0,000752.
+        $ceo = $this->ceo();
+        $this->llmPalsu(['aksi' => 'tunggu', 'ringkas' => 'masih jalan'], ['biaya' => 0.0042]);
+
+        $sebelum = app(BudgetLlm::class)->terpakai();
+
+        $goal = $this->tujuan($ceo);
+        app(Ceo::class)->putaran($goal->id);
+
+        $job = AiJob::where('source', 'ceo-putaran')
+            ->where('input->goal_id', $goal->id)
+            ->first();
+
+        $this->assertNotNull($job, 'putaran CEO harus punya baris ai_jobs');
+        $this->assertSame($ceo->id, $job->employee_id);
+        $this->assertSame(AiJob::STATUS_DONE, $job->status);
+        $this->assertSame('deepseek-v4-pro', $job->model_used);
+        $this->assertSame('0.00420000', $job->cost_usd);
+        $this->assertSame(800, $job->tokens_cache_hit);
+
+        $this->assertEqualsWithDelta(
+            $sebelum + 0.0042,
+            app(BudgetLlm::class)->terpakai(),
+            0.000001,
+            'biaya putaran CEO harus masuk hitungan anggaran harian',
+        );
+    }
+
+    public function test_putaran_yang_gagal_juga_tercatat_biayanya(): void
+    {
+        // Panggilan yang gagal tetap menagih token yang sudah terpakai.
+        $ceo = $this->ceo();
+        $this->llmPalsu([], ['ok' => false, 'error' => 'provider mati', 'biaya' => 0.0011]);
+
+        $goal = $this->tujuan($ceo);
+        app(Ceo::class)->putaran($goal->id);
+
+        $job = AiJob::where('source', 'ceo-putaran')->where('input->goal_id', $goal->id)->first();
+
+        $this->assertNotNull($job);
+        $this->assertSame(AiJob::STATUS_FAILED, $job->status);
+        $this->assertStringContainsString('provider mati', (string) $job->error);
+    }
+
+    public function test_batas_harian_ceo_menghentikan_putaran(): void
+    {
+        $ceo = $this->ceo(['daily_job_limit' => 1]);
+
+        // Satu job hari ini sudah memenuhi batasnya.
+        AiJob::create([
+            'employee_id' => $ceo->id,
+            'source' => 'ceo-putaran',
+            'status' => AiJob::STATUS_DONE,
+            'input' => ['rute' => 'ceo-putaran', 'pesan' => 'x'],
+            'cost_usd' => 0.004,
+        ]);
+
+        $this->llmPalsu(['aksi' => 'rencana', 'langkah' => [['untuk' => 'sekretaris', 'pesan' => 'x']]]);
+
+        $goal = $this->tujuan($ceo);
+        $r = app(Ceo::class)->putaran($goal->id);
+
+        $this->assertFalse($r['ok']);
+        $this->assertStringContainsString('batas job harian', $r['alasan']);
+        $this->assertSame(0, AiGoalStep::where('goal_id', $goal->id)->count());
+
+        // Dijadwalkan ulang besok, bukan dicoba lagi 15 menit lagi.
+        $this->assertNotNull($goal->fresh()->scheduled_at);
+        $this->assertTrue($goal->fresh()->scheduled_at->isAfter(now()));
     }
 
     // =================================================================

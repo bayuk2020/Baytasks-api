@@ -103,8 +103,11 @@ class PapanController extends Controller
     }
 
     /**
-     * Antrian job. Yang BELUM selesai selalu di atas, apa pun tanggalnya:
-     * job macet dari kemarin lebih perlu dilihat daripada job sukses hari ini.
+     * Antrian job, terbaru dulu, dengan saringan `?status=terbuka`.
+     *
+     * Saringannya bukan hiasan: job yang macet justru job LAMA, jadi 40 baris
+     * terbaru bisa semuanya `done` sementara ringkasan berkata "job terbuka
+     * 3". Tanpa saringan, angka itu tidak bisa ditelusuri ke barisnya.
      */
     public function jobs(Request $request)
     {
@@ -132,9 +135,16 @@ class PapanController extends Controller
                 'status' => $j->status,
                 'terbuka' => $terbuka,
                 'source' => $j->source,
+                // Tiga kunci, karena tiga generasi: `pesan` (FASE 2),
+                // `teks` (gateway FASE 1), `isi_pengguna` (eval). Tanpa
+                // cadangan ini baris lama tampil "—" dan antrian terlihat
+                // seperti job tanpa pesan, padahal pesannya ada.
+                //
                 // Pesan `/pribadi` disimpan sebagai '(pribadi)' sejak pintu
                 // masuk, jadi tidak ada yang perlu disaring lagi di sini.
-                'pesan' => mb_substr((string) ($input['pesan'] ?? ''), 0, 160),
+                'pesan' => mb_substr((string) (
+                    $input['pesan'] ?? $input['teks'] ?? $input['isi_pengguna'] ?? ''
+                ), 0, 160),
                 'ringkas' => $this->ringkasOutput($j),
                 'model' => $j->model_used,
                 'provider' => $j->provider_used,

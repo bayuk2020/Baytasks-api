@@ -42,6 +42,8 @@ use App\Http\Controllers\Api\N8n\CaptureController as N8nCaptureController;
 use App\Http\Controllers\Api\N8n\EmployeeController as N8nEmployeeController;
 use App\Http\Controllers\Api\N8n\JobController as N8nJobController;
 use App\Http\Controllers\Api\N8n\LlmController as N8nLlmController;
+use App\Http\Controllers\Api\N8n\GerbangController;
+use App\Http\Controllers\Api\KantorAi\ApprovalController as KantorAiApprovalController;
 
 /*
 |--------------------------------------------------------------------------
@@ -300,6 +302,9 @@ Route::middleware('n8n.key')->prefix('n8n')->group(function () {
     // Laravel akan mengira "macet" adalah sebuah id.
     Route::post('jobs', [N8nJobController::class, 'store']);
     Route::get('jobs/macet', [N8nJobController::class, 'macet']);
+    // FASE 2. `serah-terima` juga didaftarkan sebelum `{id}`, alasan sama.
+    Route::post('jobs/serah-terima', [N8nJobController::class, 'serahTerima']);
+    Route::get('jobs/{id}/konteks', [N8nJobController::class, 'konteks']);
     Route::patch('jobs/{id}', [N8nJobController::class, 'update']);
 
     // Otak bersama (FASE 1): satu panggilan LLM untuk satu karyawan, dengan
@@ -311,4 +316,25 @@ Route::middleware('n8n.key')->prefix('n8n')->group(function () {
     Route::post('reminders', [N8nCaptureController::class, 'reminder']);
     Route::post('ideas', [N8nCaptureController::class, 'idea']);
     Route::post('private', [N8nCaptureController::class, 'private']);
+
+    // Gerbang Telegram generik (FASE 2): satu jalur untuk SEMUA karyawan,
+    // dipanggil satu workflow n8n di path /webhook/tg/<kode>. Verifikasi
+    // secret per karyawan ada di dalam `masuk`, bukan di n8n, supaya
+    // menambah karyawan tidak butuh perubahan env service n8n (D-068).
+    Route::post('tg/masuk', [GerbangController::class, 'masuk']);
+    Route::post('tg/keluar', [GerbangController::class, 'keluar']);
+});
+
+// =========================
+// KANTOR AI -- dipakai UI BayTasks
+// =========================
+// Pintu KEDUA approval, dan angka untuk halaman "Kantor AI". Tanpa auth,
+// mengikuti pola route lain di berkas ini (lihat `finance/*`): aplikasi satu
+// pengguna di localhost, dan menambah auth ke sebagian route saja akan
+// mematikan frontend yang sudah jalan (D-025). Dicatat di docs/BACKLOG.md.
+
+Route::prefix('kantor-ai')->group(function () {
+    Route::get('approvals', [KantorAiApprovalController::class, 'index']);
+    Route::get('approvals/{id}', [KantorAiApprovalController::class, 'show']);
+    Route::post('approvals/{id}/putuskan', [KantorAiApprovalController::class, 'putuskan']);
 });

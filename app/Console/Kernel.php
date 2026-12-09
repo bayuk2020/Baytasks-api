@@ -140,6 +140,37 @@ class Kernel extends ConsoleKernel
             ->appendOutputTo(storage_path('logs/kantor_ai.log'));
 
         /**
+         * FASE 2 -- dispatcher job Kantor AI, tiap 5 menit.
+         *
+         * Tiga pekerjaan dalam satu putaran: approval yang lewat 72 jam
+         * ditandai expired (dan pesan Telegramnya diedit), job terbuka yang
+         * lewat 72 jam ditandai expired, dan job `queued` diserahkan ke n8n.
+         *
+         * `withoutOverlapping()` bukan satu-satunya pagar: klaim jobnya
+         * sendiri UPDATE bersyarat (`queued` -> `running`), jadi pemicu event
+         * yang datang berbarengan dengan cron tetap hanya menjalankan sekali.
+         *
+         * `->call()`, bukan `->command()`: `->command()` menjalankan proses
+         * anak dan CreateProcess gagal sporadis di mesin ini.
+         */
+        $schedule
+            ->call(function () {
+                try {
+                    app(\App\Services\KantorAi\Dispatcher::class)->putaran(10);
+                } catch (\Throwable $e) {
+                    \Illuminate\Support\Facades\Log::channel('stack')->error(
+                        'Dispatcher Kantor AI gagal: '.$e->getMessage(),
+                        ['file' => $e->getFile(), 'line' => $e->getLine()]
+                    );
+                    throw $e;
+                }
+            })->name('kantor-ai-dispatch')
+            ->everyFiveMinutes()
+            ->timezone('Asia/Jakarta')
+            ->withoutOverlapping()
+            ->appendOutputTo(storage_path('logs/kantor_ai.log'));
+
+        /**
          * FASE 1 -- cek saldo DeepSeek sekali sehari, 07.05 WIB.
          *
          * Lima menit sesudah laporan harian supaya dua notifikasi tidak

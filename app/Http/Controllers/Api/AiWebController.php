@@ -92,7 +92,7 @@ class AiWebController extends Controller
             - Habits: kebiasaan rutin harian (get_habits, create_habit, log_habit)
             - Finance - Akun: rekening bank/e-wallet/cash/trading (get_balances, create_account)
             - Finance - Transaksi: pemasukan & pengeluaran (get_finance_categories,
-              get_transactions, record_transaction)
+              get_transactions, record_transaction, record_transactions)
             - Finance - Kontak: orang/keluarga/karyawan/vendor (get_contacts, create_contact)
             - Finance - Budget: anggaran bulanan per kategori (get_budgets, create_budget)
             - Finance - Utang: cicilan & pelunasan (get_debts, create_debt, record_debt_payment)
@@ -117,6 +117,13 @@ class AiWebController extends Controller
             benar-benar tidak ada yang pas pakai "Other").
             SALAH BESAR kalau category="rokok" atau description dibiarkan kosong -- "rokok"
             itu nama barang, tempatnya di description, bukan di category.
+
+            KALAU SATU PESAN BERISI BANYAK TRANSAKSI (mis. daftar belanja seharian: nasi uduk
+            15rb, rokok 25rb, pulsa 50rb, ...), panggil record_transactions (JAMAK) SEKALI SAJA
+            dengan SELURUH daftarnya di parameter items. JANGAN memanggil record_transaction
+            berkali-kali satu per satu -- itu menghabiskan batas giliran tool dan bikin seluruh
+            pesannya gagal. Tanggal dan nama akun yang berlaku untuk semua item cukup ditulis
+            sekali di level atas, tidak perlu diulang di tiap item.
 
             ATURAN WAJIB anti-duplikat: sebelum membuat data baru (create_task,
             record_transaction, dsb) untuk sesuatu yang punya kemungkinan sudah ada

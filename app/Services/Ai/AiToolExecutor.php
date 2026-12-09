@@ -25,6 +25,7 @@ use App\Models\TelegramSetting;
 use App\Models\Transaction;
 use Carbon\Carbon;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 
 /**
@@ -69,6 +70,7 @@ class AiToolExecutor
             'create_account' => $this->toolCreateAccount($args),
             'get_transactions' => $this->toolGetTransactions($args),
             'record_transaction' => $this->toolRecordTransaction($args),
+            'record_transactions' => $this->toolRecordTransactions($args),
 
             // --- Finance: kontak, budget, utang, analitik ---
             'get_contacts' => $this->toolGetContacts($args),
@@ -465,7 +467,7 @@ class AiToolExecutor
      * default ke akun pertama (aplikasi ini masih 1 akun per user) -- kalau
      * nanti multi-akun, tools/prompt perlu ditambah parameter account_name dulu.
      */
-    private function toolRecordTransaction(array $args): array
+    protected function toolRecordTransaction(array $args): array
     {
         $account = $this->resolveAccount($args['account_name'] ?? null);
 
@@ -535,6 +537,222 @@ class AiToolExecutor
             'description_used' => $description,
             'transaction' => $data,
         ];
+    }
+
+    /**
+     * Modul Finance -- CREATE BANYAK transaksi sekaligus (D-062).
+     *
+     * SEMUA ATAU TIDAK SAMA SEKALI. Dua tahap yang sengaja dipisah:
+     *
+     *   Tahap 1 -- validasi SELURUH item, belum menulis apa pun. Kalau ada yang
+     *   salah, dikembalikan daftar kesalahan per nomor item plus daftar kategori
+     *   yang sah, jadi AI bisa membetulkan dan mengirim ulang SEKALI, bukan
+     *   meraba-raba satu per satu.
+     *
+     *   Tahap 2 -- tulis semuanya di dalam SATU DB::transaction().
+     *
+     * Kenapa bukan "simpan yang benar saja, lewati yang salah": ini uang. Daftar
+     * belanja yang separuh tercatat lebih berbahaya daripada error yang jelas,
+     * karena Bayu tidak tahu mana yang sudah masuk, lalu mengirim ulang
+     * seluruhnya dan sebagian jadi DOBEL. Gagal semua selalu bisa diulang dengan
+     * aman; gagal separuh tidak.
+     *
+     * Penulisannya tetap lewat toolRecordTransaction() yang sama dengan jalur
+     * tunggal, supaya saldo akun ikut ter-update oleh applyBalance() yang sama
+     * dan tidak ada implementasi tandingan yang bisa menyimpang.
+     */
+    private function toolRecordTransactions(array $args): array
+    {
+        $items = $args['items'] ?? null;
+
+        if (! is_array($items) || $items === []) {
+            return ['error' => 'Parameter items kosong. Isi dengan daftar transaksi, atau pakai record_transaction kalau cuma satu.'];
+        }
+
+        $maks = AiToolRegistry::MAX_TRANSAKSI_SEKALIGUS;
+
+        if (count($items) > $maks) {
+            return [
+                'error' => 'Terlalu banyak item: '.count($items).", maksimal {$maks} sekali kirim. "
+                    .'Pecah jadi beberapa panggilan.',
+            ];
+        }
+
+        // Nilai bersama di level atas, boleh ditimpa per item.
+        $akunBersama = $args['account_name'] ?? null;
+        $tanggalBersama = $args['date'] ?? null;
+
+        // ---- Tahap 1: validasi semuanya, belum menulis apa pun ----
+        $siap = [];
+        $masalah = [];
+
+        foreach (array_values($items) as $i => $item) {
+            $nomor = $i + 1;
+
+            if (! is_array($item)) {
+                $masalah[] = ['item' => $nomor, 'error' => 'Bentuk item tidak dikenali, harus objek.'];
+
+                continue;
+            }
+
+            $item['account_name'] = $item['account_name'] ?? $akunBersama;
+            $item['date'] = $item['date'] ?? $tanggalBersama;
+
+            $salah = $this->periksaTransaksi($item);
+
+            if ($salah !== null) {
+                $masalah[] = ['item' => $nomor, 'description' => $item['description'] ?? null] + $salah;
+
+                continue;
+            }
+
+            $siap[$nomor] = $item;
+        }
+
+        if ($masalah !== []) {
+            return [
+                'error' => count($masalah).' dari '.count($items).' item belum benar, jadi TIDAK ADA yang disimpan. '
+                    .'Betulkan item yang disebut di bawah, lalu kirim ULANG SELURUH daftarnya sekali lagi.',
+                'tersimpan' => 0,
+                'masalah' => $masalah,
+            ];
+        }
+
+        // ---- Tahap 2: tulis semuanya, satu transaksi database ----
+        try {
+            $hasil = DB::transaction(function () use ($siap) {
+                $tercatat = [];
+
+                foreach ($siap as $nomor => $item) {
+                    $r = $this->toolRecordTransaction($item);
+
+                    // toolRecordTransaction() mengembalikan error sebagai array
+                    // biasa, bukan exception -- jadi diperiksa di sini supaya
+                    // kegagalan tetap membatalkan seluruh batch.
+                    if (! ($r['success'] ?? false)) {
+                        throw new \RuntimeException(
+                            "Item {$nomor} gagal disimpan: ".($r['error'] ?? 'sebab tidak diketahui')
+                        );
+                    }
+
+                    $tercatat[] = [
+                        'item' => $nomor,
+                        'description' => $r['description_used'],
+                        'category' => $r['category_used'],
+                        'amount' => (float) ($item['amount'] ?? 0),
+                        'type' => $item['type'] ?? 'expense',
+                    ];
+                }
+
+                return $tercatat;
+            });
+        } catch (\Throwable $e) {
+            return [
+                'error' => 'Batal menyimpan SELURUH daftar supaya tidak ada yang tercatat separuh: '.$e->getMessage(),
+                'tersimpan' => 0,
+            ];
+        }
+
+        // Keduanya selalu float, juga kalau nol -- supaya bentuk hasilnya tidak
+        // berubah-ubah (kadang 0, kadang 0.0) tergantung isi daftarnya.
+        $totalKeluar = (float) array_sum(array_map(
+            fn (array $t) => $t['type'] === 'expense' ? $t['amount'] : 0,
+            $hasil
+        ));
+        $totalMasuk = (float) array_sum(array_map(
+            fn (array $t) => $t['type'] === 'income' ? $t['amount'] : 0,
+            $hasil
+        ));
+
+        return [
+            'success' => true,
+            'tersimpan' => count($hasil),
+            'total_pengeluaran' => $totalKeluar,
+            'total_pemasukan' => $totalMasuk,
+            'account_name' => $this->resolveAccount($akunBersama)?->name,
+            'transaksi' => $hasil,
+        ];
+    }
+
+    /**
+     * Periksa SATU item batch tanpa menulis apa pun.
+     *
+     * Aturannya dibuat sama dengan yang dijalankan toolRecordTransaction() saat
+     * menyimpan -- kalau yang ini meloloskan sesuatu yang nanti ditolak di sana,
+     * batch-nya batal di tahap 2 dan pesannya jadi kurang membantu.
+     *
+     * @return array|null null kalau item ini sudah benar
+     */
+    private function periksaTransaksi(array $item): ?array
+    {
+        // Tanpa akun tidak ada yang bisa ditulis sama sekali. Diperiksa di
+        // tahap 1 supaya pesannya sama dengan jalur tunggal, bukan muncul
+        // sebagai "batal menyimpan seluruh daftar" yang menyesatkan.
+        if (! $this->resolveAccount($item['account_name'] ?? null)) {
+            return ['error' => 'Belum ada akun finance yang terdaftar. Panggil get_balances untuk cek, atau create_account untuk membuatnya dulu.'];
+        }
+
+        $description = trim((string) ($item['description'] ?? ''));
+
+        if ($description === '') {
+            return ['error' => 'description kosong. Isi dengan barang/jasanya, mis. "Beli nasi uduk".'];
+        }
+
+        // Angka polos saja. TransactionController menolak "18rb" lewat aturan
+        // `numeric`, tapi kalau baru ketahuan di tahap 2 seluruh batch batal
+        // dan AI cuma dapat satu pesan gagal untuk semuanya.
+        if (! is_numeric($item['amount'] ?? null)) {
+            return [
+                'error' => 'amount harus angka polos, bukan teks bersatuan atau berpemisah ribuan -- '
+                    .'kirim 18000, jangan "18rb". Diterima: '.json_encode($item['amount'] ?? null).'.',
+            ];
+        }
+
+        $amount = (float) $item['amount'];
+
+        if ($amount <= 0) {
+            return ['error' => "amount harus lebih dari 0, diterima: {$amount}."];
+        }
+
+        // date ikut diperiksa di sini dengan alasan yang sama: aturan `date` di
+        // controller akan melempar ValidationException di tahap 2, dan itu
+        // membatalkan seluruh daftar karena satu tanggal yang salah tulis.
+        $date = $item['date'] ?? null;
+
+        if ($date !== null && trim((string) $date) !== '') {
+            try {
+                Carbon::parse((string) $date);
+            } catch (\Throwable) {
+                return [
+                    'error' => 'date tidak bisa dibaca: '.json_encode($date)
+                        .'. Pakai format "YYYY-MM-DD", mis. "2026-12-07".',
+                ];
+            }
+        }
+
+        $type = $item['type'] ?? 'expense';
+
+        if (! in_array($type, ['income', 'expense'], true)) {
+            return ['error' => "type harus 'income' atau 'expense', diterima: ".json_encode($type).'.'];
+        }
+
+        $category = trim((string) ($item['category'] ?? ''));
+        $valid = FinanceCategory::where('type', $type === 'income' ? 'income' : 'expense')
+            ->orderBy('sort_order')
+            ->pluck('name');
+
+        if ($valid->isNotEmpty()) {
+            $cocok = $valid->first(fn (string $c) => mb_strtolower($c) === mb_strtolower($category));
+
+            if (! $cocok) {
+                return [
+                    'error' => "Kategori \"{$category}\" tidak ada di daftar resmi untuk type={$type}.",
+                    'valid_categories' => $valid->values()->all(),
+                ];
+            }
+        }
+
+        return null;
     }
 
     /**

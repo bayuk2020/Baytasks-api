@@ -90,8 +90,40 @@ class AiService
      * Timeout per panggilan HTTP (detik). Sengaja dibuat pendek karena ini
      * dipanggil sinkron dari dalam webhook Telegram — kalau kelamaan, Telegram
      * bisa retry webhook-nya dan bikin aksi (mis. record_transaction) kepanggil dobel.
+     *
+     * Dinaikkan 10 -> 15 pada 7 Des 2026 berdasarkan pengukuran, bukan perasaan.
+     * Dengan beban REALISTIS (seluruh daftar tool ikut dikirim, bukan "jawab
+     * halo" polos):
+     *     Groq 2.762 ms | OpenRouter 2.850 ms | Cohere 5.851 ms
+     * Pada 10 detik, Cohere cuma punya margin 1,7x dan sempat benar-benar kena
+     * cURL 28 pada 7 Des. 15 detik memberi margin 2,5x dari yang terlambat.
      */
-    private const TIMEOUT_SECONDS = 10;
+    private const TIMEOUT_SECONDS = 15;
+
+    /**
+     * Batas waktu TOTAL untuk satu panggilan chat(), lintas semua ronde tool
+     * call dan semua key/provider.
+     *
+     * KENAPA PERLU, padahal sudah ada timeout per panggilan: timeout per
+     * panggilan tidak membatasi JUMLAH panggilan. Worst case = jumlah key x
+     * jumlah provider x jumlah ronde. Dengan 4 entri rantai, 15 detik, dan 5
+     * ronde, itu 300 detik — dan AiHandler dipanggil SINKRON di dalam webhook
+     * Telegram (TelegramWebhookController::131, tanpa queue), jadi Telegram
+     * sudah retry berkali-kali jauh sebelum selesai. Retry berarti
+     * record_transaction jalan DUA KALI.
+     *
+     * Bahayanya naik persis saat rantai diperpanjang: menambah 10 key Gemini
+     * membuat satu ronde saja berpotensi 150 detik. Pagar ini membuat
+     * penambahan key tetap aman — key berikutnya hanya dicoba kalau waktunya
+     * masih ada.
+     *
+     * 45 detik dipilih supaya masih di bawah ambang retry Telegram, sambil
+     * cukup untuk 3 ronde tool call pada kecepatan terukur di atas.
+     */
+    private const TOTAL_BUDGET_SECONDS = 45;
+
+    /** Batas waktu absolut untuk chat() yang sedang berjalan (epoch float). */
+    private ?float $deadline = null;
 
     /**
      * Jalankan percakapan dengan AI, otomatis mengeksekusi tool calling secara
@@ -121,8 +153,16 @@ class AiService
     public function chat(array $messages, array $tools, callable $executeTool, int $maxIterations = 5): array
     {
         $conversation = $messages;
+        $this->deadline = microtime(true) + self::TOTAL_BUDGET_SECONDS;
 
         for ($i = 1; $i <= $maxIterations; $i++) {
+            if ($this->sisaWaktu() <= 0) {
+                throw new RuntimeException(
+                    'Waktu habis setelah '.self::TOTAL_BUDGET_SECONDS." detik di ronde ke-{$i}. "
+                    .'Pesannya kemungkinan butuh terlalu banyak tool call sekaligus — coba pecah jadi beberapa pesan.'
+                );
+            }
+
             $result = $this->sendConversation($conversation, $tools);
 
             if ($result['type'] === 'text') {
@@ -139,7 +179,16 @@ class AiService
             $conversation[] = [
                 'role' => 'assistant',
                 'content' => null,
-                'tool_calls' => [['id' => $callId, 'name' => $toolName, 'arguments' => $toolArgs]],
+                'tool_calls' => [[
+                    'id' => $callId,
+                    'name' => $toolName,
+                    'arguments' => $toolArgs,
+                    // Dibawa apa adanya supaya toGeminiPayload() bisa mengirimkannya
+                    // balik ke Gemini di iterasi berikutnya. null kalau giliran ini
+                    // dijawab provider lain -- payload OpenAI-compatible memang
+                    // tidak memakainya.
+                    'thought_signature' => $result['function']['thought_signature'] ?? null,
+                ]],
             ];
 
             try {
@@ -185,8 +234,18 @@ class AiService
         }
 
         $errors = [];
+        $dilewati = 0;
 
         foreach ($chain as [$label, $callback]) {
+            // Key/provider berikutnya hanya dicoba kalau waktunya masih ada.
+            // Tanpa ini, memperpanjang rantai (mis. menambah key Gemini) ikut
+            // memperpanjang worst case sampai Telegram retry.
+            if ($this->sisaWaktu() <= 1.0) {
+                $dilewati++;
+
+                continue;
+            }
+
             try {
                 $result = $callback($messages, $tools);
                 $result['provider'] = $label;
@@ -196,6 +255,11 @@ class AiService
                 $errors[] = "{$label}: {$e->getMessage()}";
                 Log::warning("[AiService] {$label} gagal, coba key/provider berikutnya: {$e->getMessage()}");
             }
+        }
+
+        if ($dilewati > 0) {
+            $errors[] = "{$dilewati} key/provider sisanya dilewati karena waktu "
+                .self::TOTAL_BUDGET_SECONDS.' detik sudah habis';
         }
 
         throw new RuntimeException(
@@ -252,6 +316,36 @@ class AiService
      *
      * @return string[]
      */
+    /**
+     * Sisa jatah waktu chat() yang sedang berjalan, dalam detik.
+     *
+     * Tak terbatas (PHP_INT_MAX) kalau dipanggil di luar chat() — supaya
+     * pemakaian lain tidak ikut terpagari diam-diam.
+     */
+    private function sisaWaktu(): float
+    {
+        return $this->deadline === null
+            ? (float) PHP_INT_MAX
+            : $this->deadline - microtime(true);
+    }
+
+    /**
+     * Timeout untuk SATU panggilan HTTP: yang mana pun yang lebih pendek antara
+     * batas per panggilan dan sisa jatah total. Tanpa ini, panggilan terakhir
+     * bisa melewati batas total sampai 15 detik.
+     */
+    private function timeoutPanggilan(): int
+    {
+        $sisa = $this->sisaWaktu();
+
+        if ($sisa >= self::TIMEOUT_SECONDS) {
+            return self::TIMEOUT_SECONDS;
+        }
+
+        // Minimal 1 detik: timeout 0 di Guzzle berarti "tanpa batas".
+        return max(1, (int) floor($sisa));
+    }
+
     private function getApiKeys(string $providerKey): array
     {
         $plural = (string) env("{$providerKey}_API_KEYS", '');
@@ -280,19 +374,27 @@ class AiService
             $payload['tools'] = [['functionDeclarations' => $this->toGeminiTools($tools)]];
         }
 
-        $response = Http::timeout(self::TIMEOUT_SECONDS)->post("{$url}?key={$apiKey}", $payload);
+        $response = Http::timeout($this->timeoutPanggilan())->post("{$url}?key={$apiKey}", $payload);
 
         if ($response->failed()) {
             throw new RuntimeException("HTTP {$response->status()}: ".$this->shortenBody($response->body()));
         }
 
-        $part = $response->json('candidates.0.content.parts.0');
+        $parts = $response->json('candidates.0.content.parts');
 
-        if ($part === null) {
+        if (! is_array($parts) || $parts === []) {
             throw new RuntimeException('Response Gemini tidak berisi konten yang bisa dibaca: '.$this->shortenBody($response->body()));
         }
 
-        if (isset($part['functionCall'])) {
+        // JANGAN ambil parts[0] begitu saja. Pada model thinking, part pertama
+        // sering berisi ringkasan pemikiran ("thought": true) dan functionCall-nya
+        // ada di part SESUDAHNYA -- mengambil nomor nol membuat tool call-nya
+        // tidak terlihat sama sekali, lalu dibaca sebagai balasan teks kosong.
+        foreach ($parts as $part) {
+            if (! is_array($part) || ! isset($part['functionCall'])) {
+                continue;
+            }
+
             return [
                 'type' => 'function_call',
                 'content' => null,
@@ -300,13 +402,37 @@ class AiService
                     'id' => null, // Gemini tidak menerbitkan call-id, chat() yang generate sendiri.
                     'name' => $part['functionCall']['name'],
                     'arguments' => $part['functionCall']['args'] ?? [],
+                    // WAJIB disimpan. Gemini 2.5+ menerbitkan tanda tangan ini di
+                    // tiap functionCall dan MENUNTUTNYA dikirim balik pada giliran
+                    // berikutnya. Tanpa itu, ronde kedua ditolak:
+                    //   400 Function call is missing a thought_signature in
+                    //       functionCall parts.
+                    // Efeknya: percakapan yang butuh LEBIH DARI SATU tool call
+                    // SELALU gagal di Gemini lalu jatuh ke provider cadangan --
+                    // dan tool call pertama di BayTasks hampir selalu
+                    // get_finance_categories, jadi seluruh alur keuangan kena.
+                    // Dikirim balik oleh toGeminiPayload().
+                    'thought_signature' => $part['thoughtSignature'] ?? null,
                 ],
             ];
         }
 
+        // Tidak ada tool call: gabungkan SEMUA part teks, lewati part pemikiran.
+        // Model thinking memecah jawaban jadi beberapa part, jadi mengambil satu
+        // saja memotong jawabannya di tengah.
+        $teks = '';
+
+        foreach ($parts as $part) {
+            if (! is_array($part) || ($part['thought'] ?? false) === true) {
+                continue;
+            }
+
+            $teks .= $part['text'] ?? '';
+        }
+
         return [
             'type' => 'text',
-            'content' => $part['text'] ?? '',
+            'content' => $teks,
             'function' => null,
         ];
     }
@@ -322,7 +448,7 @@ class AiService
             $payload['tools'] = $this->toOpenAiTools($tools);
         }
 
-        $response = Http::withToken($apiKey)->timeout(self::TIMEOUT_SECONDS)->post($url, $payload);
+        $response = Http::withToken($apiKey)->timeout($this->timeoutPanggilan())->post($url, $payload);
 
         if ($response->failed()) {
             throw new RuntimeException("HTTP {$response->status()}: ".$this->shortenBody($response->body()));
@@ -449,10 +575,7 @@ class AiService
                         // Efeknya persis seperti bug enum di sanitizeSchemaForGemini:
                         // percakapan yang butuh tool tanpa argumen SELALU gagal di
                         // Gemini lalu jatuh ke provider cadangan.
-                        'parts' => [['functionCall' => [
-                            'name' => $tc['name'],
-                            'args' => (object) ($tc['arguments'] ?? []),
-                        ]]],
+                        'parts' => [$this->geminiFunctionCallPart($tc)],
                     ];
                 } else {
                     $contents[] = ['role' => 'model', 'parts' => [['text' => $m['content'] ?? '']]];
@@ -497,7 +620,10 @@ class AiService
             'function' => [
                 'name' => $tool['name'],
                 'description' => $tool['description'] ?? '',
-                'parameters' => $tool['parameters'] ?? ['type' => 'object', 'properties' => new \stdClass()],
+                'parameters' => $this->allowNullForOptional(
+                    $tool['parameters'] ?? ['type' => 'object', 'properties' => new \stdClass()],
+                    false
+                ),
             ],
         ], $tools);
     }
@@ -510,10 +636,121 @@ class AiService
         return array_map(fn (array $tool) => [
             'name' => $tool['name'],
             'description' => $tool['description'] ?? '',
+            // Urutannya penting: boleh-null dulu (menambah `nullable: true`),
+            // baru dirapikan untuk Gemini. Dibalik pun hasilnya sama, tapi
+            // urutan ini membuat sanitize selalu melihat skema yang sudah final.
             'parameters' => $this->sanitizeSchemaForGemini(
-                $tool['parameters'] ?? ['type' => 'object', 'properties' => new \stdClass()]
+                $this->allowNullForOptional(
+                    $tool['parameters'] ?? ['type' => 'object', 'properties' => new \stdClass()],
+                    true
+                )
             ),
         ], $tools);
+    }
+
+    /**
+     * Susun satu part `functionCall` untuk riwayat percakapan Gemini.
+     *
+     * Dipisah jadi method sendiri karena ada DUA jebakan di sini, dan keduanya
+     * sudah pernah mematikan seluruh fitur AI:
+     *
+     * 1. `args` di sisi Gemini bertipe protobuf Struct, yaitu OBJEK. Kalau tool
+     *    dipanggil tanpa argumen (mis. get_finance_categories), `$tc['arguments']`
+     *    berisi array PHP kosong dan json_encode([]) menghasilkan `[]` -- sebuah
+     *    LIST. Gemini menolaknya dengan "Proto field is not repeating, cannot
+     *    start list". Karena itu cast (object) WAJIB.
+     *
+     * 2. `thoughtSignature` harus dikirim balik persis seperti yang diterbitkan
+     *    Gemini, dan letaknya BERSEBELAHAN dengan `functionCall` di dalam part
+     *    yang sama -- bukan di dalam `functionCall`. Kalau giliran itu dijawab
+     *    provider lain, nilainya null dan field-nya tidak dikirim sama sekali;
+     *    mengirim field kosong lebih buruk daripada tidak mengirimnya.
+     *
+     * @param  array{name: string, arguments?: array, thought_signature?: ?string}  $tc
+     */
+    private function geminiFunctionCallPart(array $tc): array
+    {
+        $part = [
+            'functionCall' => [
+                'name' => $tc['name'],
+                'args' => (object) ($tc['arguments'] ?? []),
+            ],
+        ];
+
+        if (! empty($tc['thought_signature'])) {
+            $part['thoughtSignature'] = $tc['thought_signature'];
+        }
+
+        return $part;
+    }
+
+    /**
+     * Lebarkan tipe setiap properti OPSIONAL supaya boleh bernilai null.
+     *
+     * MASALAH YANG DIPERBAIKI
+     * Puluhan properti di AiToolRegistry punya deskripsi yang menyuruh model
+     * mengosongkannya -- "Kosongkan kalau user tidak menyebut", "Kosongkan untuk
+     * semua kategori", dan seterusnya -- tapi tipenya dideklarasikan skalar
+     * polos, contohnya:
+     *
+     *     'account_name' => ['type' => 'string', 'description' => '... Kosongkan kalau ...']
+     *
+     * Jadi model menurut dan mengirim `null`, lalu validator tool call Groq
+     * menolak SELURUH request-nya:
+     *     400 parameters for tool record_transaction did not match schema:
+     *         'account_name': expected string, but got null
+     *
+     * Skemanya bertengkar dengan deskripsinya sendiri. Diperbaiki di sini, di
+     * penerjemah, BUKAN dengan menyunting 25+ deskripsi satu per satu: aturannya
+     * jadi berlaku untuk tool yang ada sekarang maupun yang ditambah nanti, dan
+     * tidak ada yang bisa lupa menerapkannya.
+     *
+     * Properti yang ada di `required` TIDAK dilebarkan -- yang wajib tetap wajib.
+     *
+     * @param  bool  $untukGemini  Gemini memakai subset OpenAPI 3.0: tipe union
+     *                             `["string","null"]` tidak sah di sana, yang
+     *                             dipakai `nullable: true`. Provider
+     *                             OpenAI-compatible sebaliknya.
+     */
+    private function allowNullForOptional(mixed $schema, bool $untukGemini): mixed
+    {
+        if (! is_array($schema)) {
+            return $schema;
+        }
+
+        if (isset($schema['properties']) && is_array($schema['properties'])) {
+            $wajib = is_array($schema['required'] ?? null) ? $schema['required'] : [];
+
+            foreach ($schema['properties'] as $nama => $properti) {
+                $properti = $this->allowNullForOptional($properti, $untukGemini);
+
+                if (! in_array($nama, $wajib, true) && is_array($properti) && isset($properti['type'])) {
+                    $properti = $untukGemini
+                        ? $properti + ['nullable' => true]
+                        : ['type' => $this->tipePlusNull($properti['type'])] + $properti;
+                }
+
+                $schema['properties'][$nama] = $properti;
+            }
+        }
+
+        if (isset($schema['items'])) {
+            $schema['items'] = $this->allowNullForOptional($schema['items'], $untukGemini);
+        }
+
+        return $schema;
+    }
+
+    /** Tambahkan "null" ke tipe JSON Schema, baik yang tunggal maupun union. */
+    private function tipePlusNull(mixed $tipe): array
+    {
+        $daftar = is_array($tipe) ? $tipe : [$tipe];
+
+        if (! in_array('null', $daftar, true)) {
+            $daftar[] = 'null';
+        }
+
+        return array_values($daftar);
     }
 
     /**

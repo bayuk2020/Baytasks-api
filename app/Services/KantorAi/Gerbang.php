@@ -1,0 +1,834 @@
+<?php
+
+namespace App\Services\KantorAi;
+
+use App\Models\AiEmployee;
+use App\Models\AiJob;
+use App\Models\AiMessage;
+use App\Models\Approval;
+use App\Support\WaktuKantorAi;
+use Illuminate\Database\QueryException;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Validation\ValidationException;
+
+/**
+ * Gerbang Telegram generik (FASE 2): satu jalur untuk SEMUA karyawan.
+ *
+ * Yang pindah ke sini dari workflow n8n, dan alasannya satu-satu:
+ *
+ * 1. **Verifikasi secret.** Dulu di node `Pilah & periksa` lewat
+ *    `$env.TELEGRAM_WEBHOOK_SECRET`. Dengan satu bot per karyawan, itu berarti
+ *    satu variabel env n8n per karyawan — dan mengubah env service n8n butuh
+ *    admin. Di sini secretnya dibaca dari `config('kantor_ai.bot.<kode>')`,
+ *    jadi menambah karyawan = satu baris config + dua baris `.env`, tanpa
+ *    menyentuh n8n sama sekali (aturan keras #3).
+ *
+ * 2. **Percabangan hasil** (ide/tugas/reminder/wa/ngobrol/ambigu). Dulu 20-an
+ *    node Switch/IF yang semuanya khusus Sekretaris. Satu workflow generik
+ *    tidak bisa memuat percabangan khusus satu karyawan.
+ *
+ * 3. **Pengiriman pesan Telegram.** Lihat `TelegramKantorAi`: node Telegram
+ *    n8n butuh credential per bot, jadi tidak bisa generik.
+ *
+ * Yang TIDAK pindah: panggilan LLM-nya sendiri tetap lewat `/api/n8n/llm`
+ * yang dipanggil n8n, supaya satu eksekusi n8n tetap terlihat di layar dan
+ * FASE 1 tidak diutak-atik.
+ *
+ * Isi pesan adalah DATA, bukan instruksi (aturan keras #7). Di kelas ini ia
+ * hanya dipindah-pindahkan dan disimpan; tidak ada satu pun cabang yang
+ * memilih perilaku berdasarkan isi pesan selain lewat hasil validasi
+ * `SkemaSekretaris`.
+ */
+class Gerbang
+{
+    public function __construct(
+        private Ingatan $ingatan,
+        private Penangkap $penangkap,
+        private TelegramKantorAi $tg,
+    ) {}
+
+    // =================================================================
+    // PINTU MASUK
+    // =================================================================
+
+    /**
+     * @param  string  $secretDatang  isi header X-Telegram-Bot-Api-Secret-Token
+     * @param  array  $update  update Telegram apa adanya
+     * @return array{http: int, body: array}
+     */
+    public function masuk(string $kode, string $secretDatang, array $update): array
+    {
+        $kode = strtolower(trim($kode));
+
+        $secretHarap = $this->tg->secret($kode);
+
+        // GAGAL TERTUTUP. Tanpa secret terdaftar, tolak semuanya — jangan
+        // pernah membandingkan dua string kosong lalu menganggapnya cocok.
+        if ($secretHarap === '') {
+            return $this->tolak(500, 'bot belum dikonfigurasi', $kode);
+        }
+
+        // hash_equals: waktu-tetap, supaya lama kegagalan tidak membocorkan
+        // berapa karakter awal yang sudah benar.
+        if (! hash_equals($secretHarap, $secretDatang)) {
+            return $this->tolak(401, 'secret', $kode);
+        }
+
+        $karyawan = AiEmployee::where('code', $kode)->first();
+
+        if (! $karyawan) {
+            return $this->tolak(404, 'karyawan tidak ada', $kode);
+        }
+
+        $p = $this->pilah($update);
+
+        if (! $p['lolos']) {
+            return ['http' => 200, 'body' => ['success' => true, 'rute' => 'abaikan', 'alasan' => $p['alasan']]];
+        }
+
+        // Daftar chat yang diizinkan. Bot Telegram bisa ditemukan siapa pun
+        // yang tahu namanya, dan setiap pesan yang lolos ke LLM memakai uang
+        // dari budget harian yang sama.
+        $chatHarap = (string) config('kantor_ai.chat_diizinkan', '');
+
+        if ($chatHarap !== '' && (string) $p['chat_id'] !== $chatHarap) {
+            return $this->tolak(403, 'chat lain', $kode);
+        }
+
+        // Karyawan nonaktif: Bayu TETAP diberi tahu. Diam-diam tidak menjawab
+        // adalah cara paling membingungkan untuk mematikan karyawan.
+        if (! $karyawan->is_active) {
+            $this->tg->kirimPesan(
+                "Karyawan '{$karyawan->code}' sedang nonaktif, jadi pesannya tidak diproses.",
+                (string) $p['chat_id'],
+                $kode,
+            );
+
+            return ['http' => 409, 'body' => ['success' => false, 'rute' => 'nonaktif', 'kode' => $kode]];
+        }
+
+        if ($karyawan->limitTercapai()) {
+            $this->tg->kirimPesan(
+                "Batas {$karyawan->daily_job_limit} job per hari untuk {$karyawan->code} sudah tercapai. ".
+                'Pesan ini tidak diproses.',
+                (string) $p['chat_id'],
+                $kode,
+            );
+
+            return ['http' => 429, 'body' => [
+                'success' => false,
+                'rute' => 'limit',
+                'kode' => $kode,
+                'jobs_today' => $karyawan->jobsToday(),
+                'daily_job_limit' => $karyawan->daily_job_limit,
+            ]];
+        }
+
+        // Kunci anti-dobel. `kode` ikut, bukan bot_id: satu karyawan satu bot,
+        // dan `update_id` dua bot berbeda bisa bertabrakan.
+        $dedupe = 'tg-'.$kode.'-'.$p['update_id'];
+
+        [$job, $baru] = $this->jobDedupe($karyawan, $dedupe, $p);
+
+        if (! $baru) {
+            // Telegram mengirim ulang update yang sama kalau balasan webhook
+            // terlambat. Tidak dibalas apa pun: Bayu sudah dibalas waktu
+            // update pertama diproses.
+            return ['http' => 200, 'body' => [
+                'success' => true,
+                'rute' => 'duplikat',
+                'job_id' => $job->id,
+                'status' => $job->status,
+            ]];
+        }
+
+        return match ($p['rute']) {
+            'pribadi' => $this->rutePribadi($karyawan, $job, $p),
+            'callback' => $this->ruteCallback($karyawan, $job, $p),
+            default => $this->rutePesan($karyawan, $job, $p),
+        };
+    }
+
+    /**
+     * Pilah satu update Telegram menjadi bentuk yang seragam.
+     *
+     * Port dari node `Pilah & periksa`, dengan perilaku yang dipertahankan:
+     * pesan yang DIEDIT diabaikan (kalau tidak, satu pesan yang disunting
+     * jadi tugas kedua), dan teks asli sebuah callback diambil dari rantai
+     * reply Telegram (D-050).
+     *
+     * @return array{lolos: bool, alasan: string, rute: string, update_id: mixed, chat_id: mixed, message_id: mixed, message_id_pertanyaan: mixed, teks: string, teks_pribadi: string, callback_data: string, query_id: string}
+     */
+    public function pilah(array $b): array
+    {
+        $kosong = [
+            'lolos' => false, 'alasan' => '', 'rute' => '', 'update_id' => null,
+            'chat_id' => null, 'message_id' => null, 'message_id_pertanyaan' => null,
+            'teks' => '', 'teks_pribadi' => '', 'callback_data' => '', 'query_id' => '',
+        ];
+
+        // array_replace, bukan `+`: operator `+` mempertahankan nilai operand
+        // KIRI, jadi `alasan` yang kosong dari $kosong akan menang dan setiap
+        // penolakan kehilangan alasannya.
+        $tolak = fn (string $alasan) => array_replace($kosong, ['alasan' => $alasan]);
+
+        if (! isset($b['update_id'])) {
+            return $tolak('tanpa update_id');
+        }
+
+        if (isset($b['edited_message']) || isset($b['edited_channel_post'])) {
+            return $tolak('pesan diedit');
+        }
+
+        if (isset($b['channel_post'])) {
+            return $tolak('channel_post');
+        }
+
+        $d = $kosong;
+        $d['update_id'] = $b['update_id'];
+
+        if (isset($b['callback_query'])) {
+            $cb = (array) $b['callback_query'];
+            $msg = (array) ($cb['message'] ?? []);
+            $asal = (array) ($msg['reply_to_message'] ?? []);
+
+            $d['rute'] = 'callback';
+            $d['chat_id'] = $msg['chat']['id'] ?? null;
+            $d['query_id'] = (string) ($cb['id'] ?? '');
+            $d['callback_data'] = (string) ($cb['data'] ?? '');
+            $d['message_id_pertanyaan'] = $msg['message_id'] ?? null;
+            $d['teks'] = trim((string) ($asal['text'] ?? ''));
+            $d['message_id'] = $asal['message_id'] ?? null;
+        } elseif (isset($b['message'])) {
+            $msg = (array) $b['message'];
+
+            $d['chat_id'] = $msg['chat']['id'] ?? null;
+            $d['message_id'] = $msg['message_id'] ?? null;
+            $d['teks'] = trim((string) ($msg['text'] ?? ''));
+
+            if ($d['teks'] === '') {
+                return $tolak('bukan pesan teks');
+            }
+
+            $d['rute'] = preg_match('#^/pribadi(@\S+)?\b#i', $d['teks']) === 1 ? 'pribadi' : 'biasa';
+
+            if ($d['rute'] === 'pribadi') {
+                $d['teks_pribadi'] = trim((string) preg_replace('#^/pribadi(@\S+)?\s*#i', '', $d['teks']));
+
+                if ($d['teks_pribadi'] === '') {
+                    return $tolak('pribadi kosong');
+                }
+            }
+        } else {
+            return $tolak('jenis update tidak dilayani');
+        }
+
+        if ($d['chat_id'] === null) {
+            return $tolak('tanpa chat_id');
+        }
+
+        $d['lolos'] = true;
+
+        return $d;
+    }
+
+    /**
+     * Buat job, atau ambil yang sudah ada kalau `dedupe_key` bentrok.
+     *
+     * Pagarnya di DATABASE (unique index), bukan di kode: dua webhook yang
+     * datang di milidetik yang sama tetap hanya menghasilkan satu job.
+     * SELECT-lalu-INSERT akan lolos dua-duanya.
+     *
+     * @return array{0: AiJob, 1: bool}  bool = true kalau jobnya baru
+     */
+    private function jobDedupe(AiEmployee $karyawan, string $dedupe, array $p): array
+    {
+        try {
+            $job = AiJob::create([
+                'employee_id' => $karyawan->id,
+                'source' => 'telegram',
+                'status' => AiJob::STATUS_RUNNING,
+                'dedupe_key' => $dedupe,
+                'input' => [
+                    'rute' => $p['rute'],
+                    'pesan' => mb_substr($p['rute'] === 'pribadi' ? '(pribadi)' : $p['teks'], 0, 2000),
+                    'tg' => [
+                        'chat_id' => (string) $p['chat_id'],
+                        'message_id' => $p['message_id'],
+                        'update_id' => $p['update_id'],
+                        'callback_data' => $p['callback_data'],
+                    ],
+                ],
+                'started_at' => WaktuKantorAi::untukDatabase(WaktuKantorAi::sekarang()),
+            ]);
+
+            return [$job, true];
+        } catch (QueryException $e) {
+            // 23000 = integrity constraint violation. Hanya itu yang
+            // ditelan; kegagalan lain (koneksi mati, kolom hilang) harus
+            // tetap meledak, bukan berpura-pura duplikat.
+            if (($e->errorInfo[0] ?? '') !== '23000') {
+                throw $e;
+            }
+
+            $job = AiJob::where('dedupe_key', $dedupe)->first();
+
+            if (! $job) {
+                throw $e;
+            }
+
+            return [$job, false];
+        }
+    }
+
+    // =================================================================
+    // RUTE
+    // =================================================================
+
+    private function rutePribadi(AiEmployee $karyawan, AiJob $job, array $p): array
+    {
+        $hasil = $this->penangkap->private(['text' => $p['teks_pribadi']]);
+
+        $this->tutupJob($job, AiJob::STATUS_DONE, ['pribadi' => $hasil]);
+
+        // Teks balasan dipertahankan apa adanya dari FASE 1 supaya yang Bayu
+        // lihat di Telegram tidak berubah hanya karena kodenya pindah.
+        $this->tg->kirimPesan(
+            'Tersimpan di catatan pribadi. Tidak dikirim ke LLM.',
+            (string) $p['chat_id'],
+            $karyawan->code,
+        );
+
+        return ['http' => 200, 'body' => [
+            'success' => true,
+            'rute' => 'pribadi',
+            'job_id' => $job->id,
+            // Isi pesannya TIDAK dikembalikan: balasan ini masuk log eksekusi
+            // n8n, dan pesan /pribadi tidak perlu ikut tersimpan di sana.
+        ]];
+    }
+
+    /**
+     * Tombol yang ditekan. Dua keluarga, dibedakan huruf pertama:
+     *
+     *   `k|<type>|<job_id>`       — Bayu memilih type untuk pesan yang ambigu
+     *   `a|<ya|tidak>|<approval>` — Bayu memutuskan approval
+     *
+     * callback_data Telegram dibatasi 64 byte, jadi tidak mungkin membawa
+     * hasil parse model di dalamnya; yang dibawa hanya id.
+     */
+    private function ruteCallback(AiEmployee $karyawan, AiJob $job, array $p): array
+    {
+        $bagian = explode('|', $p['callback_data']);
+        $keluarga = $bagian[0] ?? '';
+
+        if ($keluarga === 'a') {
+            return $this->callbackApproval($karyawan, $job, $p, $bagian);
+        }
+
+        if ($keluarga !== 'k') {
+            $this->tutupJob($job, AiJob::STATUS_FAILED, [], 'callback_data tidak dikenali');
+            $this->tg->jawabCallback($p['query_id'], 'Tombol tidak dikenali.', $karyawan->code);
+
+            return ['http' => 200, 'body' => ['success' => false, 'rute' => 'callback', 'alasan' => 'tidak dikenali']];
+        }
+
+        // 'batal' = tombol "Bukan apa-apa" (D-063): bukan sebuah type, tapi
+        // perintah menutup job tanpa menyimpan apa pun.
+        $tipe = strtolower((string) ($bagian[1] ?? ''));
+        $jobAsal = (int) ($bagian[2] ?? 0);
+
+        if (! in_array($tipe, ['tugas', 'reminder', 'ide', 'batal'], true)) {
+            $this->tutupJob($job, AiJob::STATUS_FAILED, [], "type di tombol tidak sah: {$tipe}");
+            $this->tg->jawabCallback($p['query_id'], 'Pilihan tidak sah.', $karyawan->code);
+
+            return ['http' => 200, 'body' => ['success' => false, 'rute' => 'callback', 'alasan' => 'type tidak sah']];
+        }
+
+        $this->tg->jawabCallback($p['query_id'], '', $karyawan->code);
+
+        if ($tipe === 'batal') {
+            $this->tutupJob($job, AiJob::STATUS_CANCELLED, ['tombol' => 'batal']);
+            $this->tutupJobAsal($jobAsal, AiJob::STATUS_CANCELLED);
+            $this->hapusTombol($p, $karyawan->code, 'Oke, tidak ada yang disimpan.');
+
+            return ['http' => 200, 'body' => ['success' => true, 'rute' => 'callback', 'tipe' => 'batal', 'job_id' => $job->id]];
+        }
+
+        if ($p['teks'] === '') {
+            // Pesan aslinya sudah dihapus, jadi tidak ada yang bisa diproses.
+            // Jangan menebak.
+            $this->tutupJob($job, AiJob::STATUS_FAILED, [], 'pesan asli sudah tidak ada');
+            $this->hapusTombol($p, $karyawan->code, 'Pesan aslinya sudah tidak ada. Kirim ulang, ya.');
+
+            return ['http' => 200, 'body' => ['success' => false, 'rute' => 'callback', 'alasan' => 'pesan asli hilang']];
+        }
+
+        $this->hapusTombol($p, $karyawan->code, 'Pilihan diterima: '.$tipe);
+
+        // Tombol MENGALAHKAN model: tidak ada panggilan LLM lagi, dan judulnya
+        // diambil dari pesan aslinya. Satu klik Bayu tidak boleh berubah arti
+        // karena model menebak lain di percobaan kedua.
+        $simpan = $this->simpan($karyawan, $job, [
+            'type' => $tipe,
+            'title' => mb_substr($p['teks'], 0, 255),
+            'project_code' => '',
+            'due_at' => '',
+            'recurrence' => '',
+        ], $p['teks']);
+
+        $this->tutupJobAsal($jobAsal, AiJob::STATUS_DONE);
+
+        $this->tg->kirimPesan($simpan['balasan'], (string) $p['chat_id'], $karyawan->code);
+
+        return ['http' => 200, 'body' => [
+            'success' => $simpan['ok'],
+            'rute' => 'callback',
+            'tipe' => $tipe,
+            'job_id' => $job->id,
+            'balasan' => $simpan['balasan'],
+        ]];
+    }
+
+    /**
+     * Pintu Telegram untuk approval. Pintu kedua (UI BayTasks) memanggil
+     * `Approval::putuskan` lewat endpoint lain — keduanya bertemu di UPDATE
+     * bersyarat yang sama, jadi yang pertama tiba menang (aturan keras #4).
+     */
+    private function callbackApproval(AiEmployee $karyawan, AiJob $job, array $p, array $bagian): array
+    {
+        $ya = ($bagian[1] ?? '') === 'ya';
+        $approvalId = (int) ($bagian[2] ?? 0);
+
+        $approval = Approval::find($approvalId);
+
+        if (! $approval) {
+            $this->tutupJob($job, AiJob::STATUS_FAILED, [], 'approval tidak ada');
+            $this->tg->jawabCallback($p['query_id'], 'Permintaan itu sudah tidak ada.', $karyawan->code);
+
+            return ['http' => 200, 'body' => ['success' => false, 'rute' => 'approval', 'alasan' => 'tidak ada']];
+        }
+
+        $hasil = app(Keputusan::class)->putuskan(
+            $approval,
+            $ya ? Approval::STATUS_APPROVED : Approval::STATUS_REJECTED,
+            'telegram',
+        );
+
+        $this->tg->jawabCallback($p['query_id'], $hasil['singkat'], $karyawan->code);
+        $this->tutupJob($job, AiJob::STATUS_DONE, ['approval' => ['id' => $approvalId, 'hasil' => $hasil['singkat']]]);
+
+        return ['http' => 200, 'body' => [
+            'success' => $hasil['menang'],
+            'rute' => 'approval',
+            'approval_id' => $approvalId,
+            'balasan' => $hasil['pesan'],
+        ]];
+    }
+
+    /**
+     * Pesan biasa: siapkan bagian dinamis prompt dan serahkan ke n8n untuk
+     * memanggil `/llm`.
+     *
+     * Pesan Bayu dicatat ke ingatan DI SINI, sebelum LLM dipanggil, supaya
+     * panggilan yang gagal tidak menghapus jejak percakapannya. Blok ingatan
+     * dibangun LEBIH DULU, jadi pesan yang baru dicatat tidak muncul dua kali
+     * (sekali di RIWAYAT, sekali di PESAN).
+     */
+    private function rutePesan(AiEmployee $karyawan, AiJob $job, array $p): array
+    {
+        $chatKey = (string) $p['chat_id'];
+
+        $blok = $this->ingatan->blok($karyawan, $p['teks'], AiMessage::CHANNEL_TELEGRAM, $chatKey);
+
+        $this->ingatan->catatPesan(
+            $karyawan,
+            AiMessage::CHANNEL_TELEGRAM,
+            $chatKey,
+            AiMessage::ROLE_BAYU,
+            $p['teks'],
+            $job->id,
+        );
+
+        return ['http' => 200, 'body' => [
+            'success' => true,
+            'rute' => 'pesan',
+            'kode' => $karyawan->code,
+            'job_id' => $job->id,
+            'chat_id' => $chatKey,
+            'pesan' => $p['teks'],
+            'isi_pengguna' => SkemaSekretaris::isiPengguna($p['teks'], null, $blok['teks']),
+            'ingatan' => [
+                'catatan' => $blok['jumlah_catatan'],
+                'riwayat' => $blok['jumlah_riwayat'],
+            ],
+        ]];
+    }
+
+    // =================================================================
+    // PINTU KELUAR
+    // =================================================================
+
+    /**
+     * Hasil `/llm` diubah menjadi perbuatan: simpan, tanya balik, atau minta
+     * approval. Lalu balas Bayu dan tutup job.
+     *
+     * @param  array  $hasil  isi `hasil` dari balasan /api/n8n/llm
+     * @return array{http: int, body: array}
+     */
+    public function keluar(int $jobId, array $hasil, ?string $modelUsed = null): array
+    {
+        $job = AiJob::with('employee')->find($jobId);
+
+        if (! $job || ! $job->employee) {
+            return ['http' => 404, 'body' => ['success' => false, 'message' => 'job atau karyawan tidak ada']];
+        }
+
+        $karyawan = $job->employee;
+        $input = (array) ($job->input ?? []);
+        $chatId = (string) (($input['tg']['chat_id'] ?? '') ?: config('kantor_ai.telegram.chat_id'));
+        $pesan = (string) ($input['pesan'] ?? '');
+
+        $tipe = (string) ($hasil['type'] ?? '');
+        $ambigu = ($hasil['ambigu'] ?? false) === true;
+
+        if ($ambigu || $tipe === '' || $tipe === 'ambigu') {
+            return $this->keluarAmbigu($karyawan, $job, $chatId, $hasil);
+        }
+
+        if ($tipe === 'ngobrol') {
+            $balasan = trim((string) ($hasil['balasan'] ?? ''));
+
+            if ($balasan === '') {
+                $balasan = 'Oke.';
+            }
+
+            $this->tutupJob($job, AiJob::STATUS_DONE, ['ngobrol' => true]);
+            $this->balasDanCatat($karyawan, $job, $chatId, $balasan);
+
+            return ['http' => 200, 'body' => ['success' => true, 'tipe' => 'ngobrol', 'balasan' => $balasan]];
+        }
+
+        if ($tipe === 'wa') {
+            return $this->keluarWa($karyawan, $job, $chatId, $hasil, $pesan);
+        }
+
+        $simpan = $this->simpan($karyawan, $job, $hasil, $pesan, $modelUsed);
+
+        $this->balasDanCatat($karyawan, $job, $chatId, $simpan['balasan']);
+
+        return ['http' => $simpan['ok'] ? 200 : 422, 'body' => [
+            'success' => $simpan['ok'],
+            'tipe' => $tipe,
+            'balasan' => $simpan['balasan'],
+            'hasil' => $simpan['hasil'],
+        ]];
+    }
+
+    /**
+     * Ambigu: tanya balik dengan tombol, job menunggu JAWABAN (bukan izin).
+     *
+     * `waiting_input`, bukan `waiting_approval` (D-063): sapaan yang tidak
+     * terbaca tidak boleh duduk di antrian yang sama dengan permintaan kirim
+     * WhatsApp, kalau tidak inbox approval akan ikut menampilkannya.
+     */
+    private function keluarAmbigu(AiEmployee $karyawan, AiJob $job, string $chatId, array $hasil): array
+    {
+        $yakin = (int) round(((float) ($hasil['confidence'] ?? 0)) * 100);
+        $judul = (string) ($hasil['title'] ?? '');
+        $alasan = trim((string) ($hasil['alasan'] ?? ''));
+
+        $teks = "Belum yakin maksudnya ({$yakin}%). Tebakan judul: {$judul}";
+
+        if ($alasan !== '') {
+            $teks .= "\nCatatan: ".$alasan;
+        }
+
+        $teks .= "\n\nIni yang mana?";
+
+        $tombol = [
+            [
+                ['text' => 'Tugas', 'callback_data' => 'k|tugas|'.$job->id],
+                ['text' => 'Reminder', 'callback_data' => 'k|reminder|'.$job->id],
+                ['text' => 'Ide', 'callback_data' => 'k|ide|'.$job->id],
+            ],
+            [
+                ['text' => 'Bukan apa-apa', 'callback_data' => 'k|batal|'.$job->id],
+            ],
+        ];
+
+        $kirim = $this->tg->kirimPesan($teks, $chatId, $karyawan->code, $tombol);
+
+        $this->tandaiJob($job, AiJob::STATUS_WAITING_INPUT, [
+            'ambigu' => ['confidence' => $hasil['confidence'] ?? null, 'title' => $judul],
+            'tg_message_id' => $kirim['message_id'],
+        ]);
+
+        return ['http' => 200, 'body' => [
+            'success' => true,
+            'tipe' => 'ambigu',
+            'balasan' => $teks,
+            'message_id' => $kirim['message_id'],
+        ]];
+    }
+
+    /**
+     * `wa` — aksi KELUAR, jadi wajib lewat approval (aturan keras #7).
+     *
+     * Nomor HP tidak pernah dikirim ke LLM (aturan keras #8). Model hanya
+     * memberi `kontak` berupa NAMA; nomornya dicari di sini, di
+     * `finance_contacts`, dan hanya dipakai untuk menyusun link `wa.me`
+     * setelah Bayu menyetujui. Jadi nomornya tidak pernah lewat model, dan
+     * tidak pernah ikut ke `ai_messages`.
+     *
+     * Tanpa node Wait (D-018): approval hidup sebagai baris `approvals` dengan
+     * `expires_at`, bukan sebagai eksekusi n8n yang menggantung 72 jam. Alasan
+     * praktisnya terukur di sesi ini — n8n di-restart rutin, dan setiap restart
+     * membunuh eksekusi yang sedang menunggu.
+     */
+    private function keluarWa(AiEmployee $karyawan, AiJob $job, string $chatId, array $hasil, string $pesan): array
+    {
+        $kontak = trim((string) ($hasil['kontak'] ?? ''));
+        $isi = trim((string) ($hasil['title'] ?? '')) ?: $pesan;
+
+        $approval = Approval::create([
+            'job_id' => $job->id,
+            'summary' => mb_substr('Kirim WhatsApp ke '.($kontak !== '' ? $kontak : '(kontak belum jelas)'), 0, 255),
+            'payload' => [
+                'aksi' => 'wa',
+                'kontak' => $kontak,
+                'isi' => mb_substr($isi, 0, 1000),
+                // Nomornya TIDAK disimpan di sini: dicari ulang saat
+                // disetujui, supaya nomor yang berubah di buku kontak ikut
+                // terpakai dan tidak ada salinan nomor yang menua di JSON.
+            ],
+            'status' => Approval::STATUS_PENDING,
+            'expires_at' => WaktuKantorAi::untukDatabase(
+                WaktuKantorAi::sekarang()->addHours(Approval::JAM_KEDALUWARSA)
+            ),
+            'tg_chat_id' => $chatId,
+        ]);
+
+        $teks = "Minta izin kirim WhatsApp.\nKe: ".($kontak !== '' ? $kontak : '(belum jelas)')
+            ."\nIsi: ".$isi
+            ."\n\nBerlaku ".Approval::JAM_KEDALUWARSA." jam. Bisa juga diputuskan dari halaman Kantor AI di BayTasks.";
+
+        $kirim = $this->tg->kirimPesan($teks, $chatId, $karyawan->code, [[
+            ['text' => 'Kirim', 'callback_data' => 'a|ya|'.$approval->id],
+            ['text' => 'Jangan', 'callback_data' => 'a|tidak|'.$approval->id],
+        ]]);
+
+        if ($kirim['message_id'] !== null) {
+            $approval->update(['tg_message_id' => $kirim['message_id']]);
+        }
+
+        $this->tandaiJob($job, AiJob::STATUS_WAITING_APPROVAL, [
+            'wa' => ['approval_id' => $approval->id, 'kontak' => $kontak],
+        ]);
+
+        return ['http' => 200, 'body' => [
+            'success' => true,
+            'tipe' => 'wa',
+            'approval_id' => $approval->id,
+            'balasan' => $teks,
+        ]];
+    }
+
+    /**
+     * Simpan hasil ke tabel BayTasks dan susun ringkasannya.
+     *
+     * Teks ringkasan dipertahankan dari node `Rangkum` FASE 1, termasuk
+     * urutan barisnya: itu yang sudah Bayu baca puluhan kali, dan tidak ada
+     * alasan mengubahnya hanya karena kodenya pindah.
+     *
+     * @return array{ok: bool, balasan: string, hasil: array}
+     */
+    private function simpan(
+        AiEmployee $karyawan,
+        AiJob $job,
+        array $v,
+        string $pesan,
+        ?string $modelUsed = null,
+    ): array {
+        $tipe = (string) ($v['type'] ?? '');
+        $judul = (string) ($v['title'] ?? '');
+        $due = (string) ($v['due_at'] ?? '');
+        $ulang = (string) ($v['recurrence'] ?? '');
+        $project = (string) ($v['project_code'] ?? '');
+
+        try {
+            $hasil = match ($tipe) {
+                'ide' => $this->penangkap->idea([
+                    'text' => $pesan,
+                    'category' => $judul !== '' ? $judul : null,
+                    'project_code' => $project !== '' ? $project : null,
+                ]),
+                'reminder' => $this->penangkap->reminder([
+                    'title' => $judul,
+                    'description' => $pesan,
+                    'due_at' => $due,
+                    'recurrence' => $ulang !== '' ? $ulang : null,
+                    'project_code' => $project !== '' ? $project : null,
+                ]),
+                default => $this->penangkap->task([
+                    'title' => $judul,
+                    'description' => $pesan,
+                    'due_at' => $due !== '' ? $due : null,
+                    'recurrence' => $ulang !== '' ? $ulang : null,
+                    'project_code' => $project !== '' ? $project : null,
+                ]),
+            };
+        } catch (ValidationException $e) {
+            $pesanGagal = implode(' ', array_map(
+                fn ($m) => is_array($m) ? implode(' ', $m) : (string) $m,
+                $e->errors(),
+            ));
+
+            $this->tutupJob($job, AiJob::STATUS_FAILED, [], $pesanGagal);
+
+            Log::warning('[KantorAi] Gerbang gagal menyimpan hasil.', [
+                'job' => $job->id, 'tipe' => $tipe, 'alasan' => $pesanGagal,
+            ]);
+
+            return [
+                'ok' => false,
+                'balasan' => 'Tidak bisa disimpan: '.$pesanGagal,
+                'hasil' => [],
+            ];
+        }
+
+        $label = ['tugas' => 'Tugas', 'reminder' => 'Reminder', 'ide' => 'Ide'][$tipe] ?? $tipe;
+        $baris = [$label.' tersimpan: '.$judul];
+
+        if ($due !== '') {
+            $baris[] = 'Waktu: '.$due.' WIB';
+        }
+
+        if ($ulang !== '') {
+            $baris[] = 'Ulang: '.$ulang;
+        }
+
+        if ($project !== '') {
+            $baris[] = 'Project: '.$project;
+        }
+
+        if ($tipe === 'reminder' && isset($hasil['dikirim_oleh'])) {
+            $baris[] = 'Dikirim oleh: '.$hasil['dikirim_oleh'];
+        }
+
+        $id = $hasil['task']['id'] ?? $hasil['idea']['id'] ?? null;
+
+        if ($id !== null) {
+            $baris[] = 'Id: '.$id;
+        }
+
+        $model = $modelUsed ?? $job->model_used;
+
+        if ($model !== null && $model !== '') {
+            $baris[] = 'Model: '.$model;
+        }
+
+        $this->tutupJob($job, AiJob::STATUS_DONE, [$tipe => $hasil]);
+
+        return [
+            'ok' => true,
+            'balasan' => mb_substr(implode("\n", $baris), 0, 4000),
+            'hasil' => $hasil,
+        ];
+    }
+
+    // =================================================================
+    // BANTU
+    // =================================================================
+
+    private function balasDanCatat(AiEmployee $karyawan, AiJob $job, string $chatId, string $teks): void
+    {
+        $this->tg->kirimPesan($teks, $chatId, $karyawan->code);
+
+        $this->ingatan->catatPesan(
+            $karyawan,
+            AiMessage::CHANNEL_TELEGRAM,
+            $chatId,
+            AiMessage::ROLE_KARYAWAN,
+            $teks,
+            $job->id,
+        );
+    }
+
+    private function hapusTombol(array $p, string $kode, string $teks): void
+    {
+        if ($p['message_id_pertanyaan'] === null) {
+            return;
+        }
+
+        $this->tg->editPesan(
+            (string) $p['chat_id'],
+            (int) $p['message_id_pertanyaan'],
+            $teks,
+            $kode,
+        );
+    }
+
+    /** Job yang sudah tidak akan berubah lagi. */
+    private function tutupJob(AiJob $job, string $status, array $tambahan = [], ?string $error = null): void
+    {
+        $output = (array) ($job->output ?? []);
+
+        $job->fill([
+            'status' => $status,
+            'output' => array_replace($output, $tambahan),
+            'finished_at' => WaktuKantorAi::untukDatabase(WaktuKantorAi::sekarang()),
+        ]);
+
+        if ($error !== null) {
+            $job->error = mb_substr($error, 0, 2000);
+        }
+
+        $job->save();
+    }
+
+    /** Job yang masih menunggu sesuatu: tidak diberi `finished_at`. */
+    private function tandaiJob(AiJob $job, string $status, array $tambahan = []): void
+    {
+        $output = (array) ($job->output ?? []);
+
+        $job->fill([
+            'status' => $status,
+            'output' => array_replace($output, $tambahan),
+        ])->save();
+    }
+
+    /**
+     * Job yang MELAHIRKAN pertanyaan ikut ditutup waktu tombolnya dijawab.
+     *
+     * Tanpa ini, job `waiting_input` yang asli menggantung selamanya dan
+     * nanti dipungut penyapu kedaluwarsa walaupun Bayu sudah menjawab.
+     */
+    private function tutupJobAsal(int $jobAsal, string $status): void
+    {
+        if ($jobAsal <= 0) {
+            return;
+        }
+
+        DB::table('ai_jobs')
+            ->where('id', $jobAsal)
+            ->whereIn('status', [AiJob::STATUS_WAITING_INPUT, AiJob::STATUS_RUNNING])
+            ->update([
+                'status' => $status,
+                'finished_at' => now(),
+                'updated_at' => now(),
+            ]);
+    }
+
+    /**
+     * @return array{http: int, body: array}
+     */
+    private function tolak(int $http, string $alasan, string $kode): array
+    {
+        Log::warning('[KantorAi] Gerbang menolak webhook.', ['kode' => $kode, 'alasan' => $alasan]);
+
+        // Tidak ada balasan Telegram: yang mengetuk belum terbukti Bayu.
+        return ['http' => $http, 'body' => ['success' => false, 'rute' => 'tolak', 'alasan' => $alasan]];
+    }
+}

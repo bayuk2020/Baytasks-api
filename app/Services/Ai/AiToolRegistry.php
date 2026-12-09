@@ -29,6 +29,16 @@ namespace App\Services\Ai;
 class AiToolRegistry
 {
     /**
+     * Batas item untuk satu panggilan record_transactions.
+     *
+     * Ada batasnya supaya satu pesan tidak bisa menulis ratusan baris keuangan
+     * sekaligus -- baik karena AI salah membaca, maupun karena pesan yang memang
+     * kepanjangan. 25 jauh di atas kebutuhan sehari-hari (daftar belanja
+     * terpanjang sejauh ini 7 item) tapi tetap bisa dibatalkan manual.
+     */
+    public const MAX_TRANSAKSI_SEKALIGUS = 25;
+
+    /**
      * Semua tool yang aktif & dikirim ke AI. Tambah/kurangi daftar ini untuk
      * mengatur modul mana saja yang boleh diakses AI lewat chat bebas.
      *
@@ -59,6 +69,7 @@ class AiToolRegistry
             self::createAccount(),
             self::getTransactions(),
             self::recordTransaction(),
+            self::recordTransactions(),
 
             // --- Finance: kontak, budget, utang, analitik ---
             self::getContacts(),
@@ -429,8 +440,11 @@ class AiToolRegistry
     {
         return [
             'name' => 'record_transaction',
-            'description' => 'Mencatat transaksi keuangan BARU (pemasukan atau pengeluaran). Panggil ini '
-                .'kalau user cerita habis belanja/bayar sesuatu, atau baru saja menerima uang. WAJIB panggil '
+            'description' => 'Mencatat SATU transaksi keuangan BARU (pemasukan atau pengeluaran). Panggil ini '
+                .'kalau user cerita habis belanja/bayar sesuatu, atau baru saja menerima uang. '
+                .'KALAU USER MENYEBUT LEBIH DARI SATU TRANSAKSI SEKALIGUS (mis. daftar belanja seharian), '
+                .'JANGAN panggil tool ini berkali-kali -- pakai record_transactions (JAMAK) sekali saja. '
+                .'WAJIB panggil '
                 .'get_finance_categories DULU untuk tahu daftar kategori resmi, karena parameter category '
                 .'HANYA boleh diisi salah satu nama dari daftar itu.',
             'parameters' => [
@@ -480,6 +494,79 @@ class AiToolRegistry
                     ],
                 ],
                 'required' => ['type', 'amount', 'description', 'category'],
+            ],
+        ];
+    }
+
+    /**
+     * Modul: Finance -- CREATE BANYAK transaksi sekaligus.
+     *
+     * KENAPA ADA (D-062). Sebelum ini, pesan berisi tujuh belanjaan memaksa AI
+     * memanggil record_transaction tujuh kali berturut-turut. Tiga akibatnya,
+     * ketiganya nyata dan terukur:
+     *
+     *   1. MAX_TOOL_ITERATIONS = 5 -- delapan tool call (1 get_finance_categories
+     *      + 7 record_transaction) melewati batas, jadi pesan seperti itu SELALU
+     *      gagal betapapun benarnya kode yang lain.
+     *   2. Tiap ronde mengirim ULANG seluruh katalog tool. Terukur ~5.000 token
+     *      per panggilan, sedangkan limit Groq gratis 8.000 token/MENIT -- jadi
+     *      tujuh ronde pasti kena 429, dan itu kuota yang terbakar untuk
+     *      mengirim ulang daftar tool yang sama persis delapan kali.
+     *   3. AiHandler dipanggil sinkron di dalam webhook Telegram, jadi delapan
+     *      bolak-balik LLM berurutan membuat Telegram retry -- dan retry berarti
+     *      transaksinya tercatat dua kali.
+     *
+     * Dengan tool ini, tujuh belanjaan jadi DUA ronde (kategori, lalu satu batch).
+     *
+     * Skema itemnya diambil dari recordTransaction() supaya tidak ada dua
+     * definisi yang bisa menyimpang diam-diam.
+     */
+    public static function recordTransactions(): array
+    {
+        $satuan = self::recordTransaction()['parameters'];
+
+        // account_name & date dipindah ke level atas sebagai nilai bersama --
+        // hampir selalu sama untuk seluruh daftar belanja, dan mengulangnya di
+        // tiap item cuma memperbesar token serta memperbanyak peluang AI lupa.
+        $itemProps = $satuan['properties'];
+        unset($itemProps['account_name']);
+
+        return [
+            'name' => 'record_transactions',
+            'description' => 'Mencatat BANYAK transaksi keuangan sekaligus dalam SATU panggilan. '
+                .'PAKAI INI (bukan record_transaction berkali-kali) setiap kali user menyebut lebih dari satu '
+                .'pembelian/pemasukan dalam satu pesan -- misalnya daftar belanja seharian. '
+                .'WAJIB panggil get_finance_categories DULU, lalu kirim SELURUH daftarnya sekali jalan. '
+                .'Semua item disimpan bersama-sama: kalau ada SATU item yang kategorinya salah, TIDAK ADA '
+                .'yang tersimpan dan kamu akan dapat daftar kesalahannya per item -- perbaiki lalu kirim '
+                .'ulang seluruh daftarnya sekali lagi.',
+            'parameters' => [
+                'type' => 'object',
+                'properties' => [
+                    'items' => [
+                        'type' => 'array',
+                        'description' => 'Daftar transaksi, maksimal '.self::MAX_TRANSAKSI_SEKALIGUS.' item. '
+                            .'Urutannya dipertahankan, dan nomor item dipakai saat melaporkan kesalahan.',
+                        'items' => [
+                            'type' => 'object',
+                            'properties' => $itemProps,
+                            'required' => $satuan['required'],
+                        ],
+                    ],
+                    'account_name' => [
+                        'type' => 'string',
+                        'description' => 'Nama akun/dompet untuk SELURUH daftar (mis. "BCA", "Dana", "Cash"). '
+                            .'Kosongkan kalau user tidak menyebut -- otomatis pakai akun pertama.',
+                    ],
+                    'date' => [
+                        'type' => 'string',
+                        'description' => 'Tanggal format "YYYY-MM-DD" untuk SELURUH daftar, dipakai sebagai nilai '
+                            .'bawaan. Item yang punya date sendiri tetap memakai miliknya. Kosongkan untuk hari ini. '
+                            .'Contoh: user bilang "aku kemarin habis beli..." -> isi tanggal kemarin di sini sekali, '
+                            .'tidak perlu diulang di tiap item.',
+                    ],
+                ],
+                'required' => ['items'],
             ],
         ];
     }

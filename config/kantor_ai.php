@@ -183,6 +183,70 @@ return [
 
     /*
     |----------------------------------------------------------------------
+    | Satu bot Telegram per karyawan (FASE 2)
+    |----------------------------------------------------------------------
+    |
+    | Kunci = `code` di `ai_employees`, huruf kecil. Nama env mengikuti
+    | perintah induk: TG_BOT_<KODE>_TOKEN dan TG_BOT_<KODE>_SECRET.
+    |
+    | Kenapa daftarnya di sini dan bukan dibaca dinamis dengan
+    | env('TG_BOT_'.$kode.'_TOKEN'): env() di luar config/ adalah alasan
+    | `config:cache` dilarang di repo ini. Satu baris per karyawan baru itu
+    | harga yang murah untuk tidak menambah utang yang sama.
+    |
+    | Kenapa secret-nya diperiksa LARAVEL, bukan n8n: aturan keras #3 (secret
+    | hanya di satu tempat) dan #1 (n8n tidak menyimpan state). Akibatnya n8n
+    | memulai satu eksekusi untuk webhook yang belum terverifikasi; itu
+    | disengaja dan batasnya jelas — node pertama memanggil endpoint ini,
+    | endpoint menolak, dan tidak ada apa pun yang tertulis.
+    |
+    | Sekretaris jatuh ke env FASE 1 kalau TG_BOT_SEKRETARIS_* belum diisi,
+    | supaya memindahkan Sekretaris ke gerbang generik tidak butuh satu pun
+    | baris .env baru. Keduanya menunjuk bot TEST (aturan keras #5).
+    |
+    */
+    'bot' => [
+        'sekretaris' => [
+            'token' => env('TG_BOT_SEKRETARIS_TOKEN') ?: env('KANTOR_AI_TELEGRAM_TOKEN'),
+            'secret' => env('TG_BOT_SEKRETARIS_SECRET') ?: env('TELEGRAM_WEBHOOK_SECRET'),
+        ],
+    ],
+
+    /*
+    |----------------------------------------------------------------------
+    | Siapa yang boleh bicara dengan karyawan
+    |----------------------------------------------------------------------
+    |
+    | Satu chat_id saja: Bayu. Bukan kerapian — bot Telegram bisa ditemukan
+    | siapa pun yang tahu namanya, dan setiap pesan yang lolos ke LLM
+    | memakai uang dari budget harian yang sama.
+    |
+    | Kosong = tidak ada pembatasan. Itu hanya untuk uji; di mesin ini
+    | N8N_TELEGRAM_CHAT_ID sudah terisi.
+    |
+    */
+    'chat_diizinkan' => env('N8N_TELEGRAM_CHAT_ID'),
+
+    /*
+    |----------------------------------------------------------------------
+    | Ke mana dispatcher menyerahkan job (FASE 2)
+    |----------------------------------------------------------------------
+    |
+    | Webhook workflow `kantor-ai-job` di n8n. Kosong = dispatcher tidak
+    | menjalankan apa pun dan job tetap `queued` sampai kedaluwarsa 72 jam.
+    | Itu disengaja: job yang ditandai gagal karena dispatcher belum
+    | dikonfigurasi tidak akan selamat waktu konfigurasinya diisi.
+    |
+    | 127.0.0.1, bukan domain publik: Laravel dan n8n satu mesin, jadi tidak
+    | ada alasan panggilan ini keluar lewat Cloudflare.
+    |
+    */
+    'n8n' => [
+        'webhook_job' => env('KANTOR_AI_N8N_WEBHOOK_JOB', 'http://127.0.0.1:5678/webhook/kantor-ai/job'),
+    ],
+
+    /*
+    |----------------------------------------------------------------------
     | Schema keluaran per karyawan
     |----------------------------------------------------------------------
     |

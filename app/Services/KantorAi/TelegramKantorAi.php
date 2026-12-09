@@ -5,43 +5,169 @@ namespace App\Services\KantorAi;
 use Illuminate\Support\Facades\Log;
 
 /**
- * Pengirim notifikasi Telegram untuk Kantor AI.
+ * Pengirim pesan Telegram untuk Kantor AI.
  *
  * Tidak memakai TelegramService yang sudah ada karena kelas itu membaca
  * `env('TELEGRAM_BOT_TOKEN')` langsung di dalam method — token bot PRODUKSI,
  * tanpa cara menimpanya. Fase 1 hanya boleh memakai bot test (aturan keras
- * #5), jadi tokennya dibaca dari config: `KANTOR_AI_TELEGRAM_TOKEN` kalau
- * ada, baru jatuh ke token produksi.
+ * #5), jadi tokennya dibaca dari config.
+ *
+ * ## Kenapa LARAVEL yang mengirim, bukan node Telegram di n8n (FASE 2)
+ *
+ * Bukan selera. Node Telegram n8n butuh **credential per bot**, dibuat
+ * tangan di UI n8n. Begitu setiap karyawan punya bot sendiri, satu workflow
+ * gerbang yang generik TIDAK BISA memakai node itu: ia akan butuh satu
+ * credential dan satu node per karyawan, dan itu persis yang dihapus oleh
+ * "satu workflow untuk semua bot". Laravel bisa generik karena tokennya
+ * dibaca dari `config('kantor_ai.bot.<kode>.token')`.
+ *
+ * Alasan kedua: keputusan approval bisa datang dari UI BayTasks, di mana n8n
+ * tidak terlibat sama sekali. Yang mengedit pesan Telegram setelah itu harus
+ * Laravel. Memecah "mengirim" dan "mengedit" ke dua sistem adalah cara
+ * paling rapi untuk kehilangan `message_id`.
  *
  * Mengirim pesan keluar TIDAK menyentuh webhook bot produksi — yang dilarang
- * D-027 adalah memindahkan webhook-nya. Tapi selama KANTOR_AI_TELEGRAM_TOKEN
- * belum diisi, notifikasi ini akan muncul di chat produksi, dan itu disebut
- * di docs/LANGKAH-MANUAL.md supaya tidak jadi kejutan.
+ * D-027 adalah memindahkan webhook-nya.
  */
 class TelegramKantorAi
 {
-    /** @return bool true kalau Telegram menerima pesannya. */
-    public function kirim(string $pesan, ?string $chatId = null): bool
+    /**
+     * Token bot untuk satu karyawan.
+     *
+     * `$kode` kosong = notifikasi sistem (budget habis, saldo rendah), yang
+     * memang bukan milik karyawan mana pun dan memakai bot default.
+     */
+    public function token(?string $kode = null): string
     {
-        $token = (string) config('kantor_ai.telegram.token', '');
-        $chatId ??= (string) config('kantor_ai.telegram.chat_id', '');
+        if ($kode !== null && $kode !== '') {
+            $t = (string) config('kantor_ai.bot.'.strtolower($kode).'.token', '');
 
-        if ($token === '' || $chatId === '') {
-            // Gagal tertutup dan BERSUARA: notifikasi yang hilang tanpa jejak
-            // adalah cara paling rapi untuk tidak pernah tahu budget habis.
-            Log::warning('[KantorAi] Notifikasi Telegram tidak terkirim: token atau chat_id kosong.');
-
-            return false;
+            if ($t !== '') {
+                return $t;
+            }
         }
 
-        $ch = curl_init("https://api.telegram.org/bot{$token}/sendMessage");
+        return (string) config('kantor_ai.telegram.token', '');
+    }
+
+    /** Secret webhook yang sah untuk satu karyawan. */
+    public function secret(string $kode): string
+    {
+        return (string) config('kantor_ai.bot.'.strtolower($kode).'.secret', '');
+    }
+
+    /**
+     * @return bool true kalau Telegram menerima pesannya.
+     *
+     * Tanda tangan lama dipertahankan: BudgetLlm dan `kantor-ai:cek-saldo`
+     * memanggilnya dan memperlakukan hasilnya sebagai bool.
+     */
+    public function kirim(string $pesan, ?string $chatId = null): bool
+    {
+        return $this->kirimPesan($pesan, $chatId)['ok'];
+    }
+
+    /**
+     * Kirim satu pesan, dan kembalikan `message_id`-nya.
+     *
+     * `message_id` dipakai approval: tanpa itu, pesan tombol tidak bisa
+     * diedit setelah keputusan datang dari pintu yang lain.
+     *
+     * @param  array|null  $tombol  inline keyboard: [[['text'=>..,'callback_data'=>..]]]
+     * @return array{ok: bool, message_id: ?int, http: int}
+     */
+    public function kirimPesan(
+        string $pesan,
+        ?string $chatId = null,
+        ?string $kode = null,
+        ?array $tombol = null,
+    ): array {
+        $chatId ??= (string) config('kantor_ai.telegram.chat_id', '');
+
+        $body = [
+            'chat_id' => $chatId,
+            'text' => $pesan,
+            'disable_web_page_preview' => true,
+        ];
+
+        if ($tombol !== null && $tombol !== []) {
+            $body['reply_markup'] = ['inline_keyboard' => $tombol];
+        }
+
+        $r = $this->panggil('sendMessage', $body, $kode, $chatId);
+
+        return [
+            'ok' => $r['ok'],
+            'message_id' => isset($r['hasil']['result']['message_id'])
+                ? (int) $r['hasil']['result']['message_id']
+                : null,
+            'http' => $r['http'],
+        ];
+    }
+
+    /**
+     * Ganti isi pesan yang sudah terkirim, dan buang tombolnya.
+     *
+     * Inilah yang membuat pintu yang kalah terlihat: begitu satu pintu
+     * memutuskan, tombol di Telegram hilang, jadi tidak ada yang mengklik
+     * tombol mati lalu bertanya-tanya kenapa tidak terjadi apa-apa.
+     */
+    public function editPesan(
+        string $chatId,
+        int $messageId,
+        string $pesan,
+        ?string $kode = null,
+        ?array $tombol = null,
+    ): bool {
+        $body = [
+            'chat_id' => $chatId,
+            'message_id' => $messageId,
+            'text' => $pesan,
+            'disable_web_page_preview' => true,
+            // Kirim reply_markup kosong secara EKSPLISIT. Tanpa field ini
+            // Telegram membiarkan tombol lama tetap menempel.
+            'reply_markup' => ['inline_keyboard' => $tombol ?? []],
+        ];
+
+        return $this->panggil('editMessageText', $body, $kode, $chatId)['ok'];
+    }
+
+    /**
+     * Hentikan animasi "loading" di tombol yang baru diklik.
+     *
+     * Wajib dalam 10 detik, kalau tidak Telegram menampilkan tanda seru di
+     * sisi Bayu walaupun keputusannya sudah tercatat.
+     */
+    public function jawabCallback(string $callbackId, string $teks = '', ?string $kode = null): bool
+    {
+        return $this->panggil('answerCallbackQuery', [
+            'callback_query_id' => $callbackId,
+            'text' => mb_substr($teks, 0, 200),
+        ], $kode, null)['ok'];
+    }
+
+    /**
+     * @return array{ok: bool, http: int, hasil: array}
+     */
+    private function panggil(string $metode, array $body, ?string $kode, ?string $chatId): array
+    {
+        $token = $this->token($kode);
+
+        if ($token === '' || ($chatId !== null && $chatId === '')) {
+            // Gagal tertutup dan BERSUARA: pesan yang hilang tanpa jejak
+            // adalah cara paling rapi untuk tidak pernah tahu ada yang rusak.
+            Log::warning('[KantorAi] Telegram tidak dipanggil: token atau chat_id kosong.', [
+                'metode' => $metode,
+                'kode' => $kode,
+            ]);
+
+            return ['ok' => false, 'http' => 0, 'hasil' => []];
+        }
+
+        $ch = curl_init("https://api.telegram.org/bot{$token}/{$metode}");
         curl_setopt_array($ch, [
             CURLOPT_POST => true,
-            CURLOPT_POSTFIELDS => json_encode([
-                'chat_id' => $chatId,
-                'text' => $pesan,
-                'disable_web_page_preview' => true,
-            ], JSON_UNESCAPED_UNICODE),
+            CURLOPT_POSTFIELDS => json_encode($body, JSON_UNESCAPED_UNICODE),
             CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
             CURLOPT_RETURNTRANSFER => true,
             CURLOPT_CONNECTTIMEOUT => 10,
@@ -49,21 +175,26 @@ class TelegramKantorAi
         ]);
 
         $resp = curl_exec($ch);
-        $kode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        $http = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
         $err = curl_error($ch);
         curl_close($ch);
 
-        if ($kode !== 200) {
-            Log::warning('[KantorAi] Telegram menolak notifikasi.', [
-                'http' => $kode,
+        if ($http !== 200) {
+            Log::warning('[KantorAi] Telegram menolak panggilan.', [
+                'metode' => $metode,
+                'http' => $http,
                 'curl' => $err,
-                // Isi balasan Telegram TIDAK memuat token, jadi aman dicatat.
+                // Balasan Telegram TIDAK memuat token, jadi aman dicatat.
                 'balasan' => mb_substr((string) $resp, 0, 300),
             ]);
 
-            return false;
+            return ['ok' => false, 'http' => $http, 'hasil' => []];
         }
 
-        return true;
+        return [
+            'ok' => true,
+            'http' => $http,
+            'hasil' => (array) (json_decode((string) $resp, true) ?? []),
+        ];
     }
 }

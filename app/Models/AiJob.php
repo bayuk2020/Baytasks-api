@@ -11,9 +11,15 @@ class AiJob extends Model
     protected $fillable = [
         'employee_id',
         'project_id',
+        // FASE 2: serah terima antar karyawan. Job anak menunjuk job induknya.
+        'parent_job_id',
         'source',
         'input',
         'status',
+        // FASE 2: dispatcher. `scheduled_at` kosong = boleh jalan sekarang;
+        // terisi = tunggu sampai lewat (dipakai untuk jam off-peak DeepSeek).
+        'scheduled_at',
+        'dispatch_count',
         'output',
         'model_used',
         // FASE 1: provider yang akhirnya menjawab, pecahan token cache, biaya,
@@ -41,6 +47,7 @@ class AiJob extends Model
         'output' => 'array',
         'started_at' => 'datetime',
         'finished_at' => 'datetime',
+        'scheduled_at' => 'datetime',
         // string, bukan float: decimal(12,8) dibaca sebagai string supaya
         // penjumlahan budget harian tidak kehilangan digit terakhir. Yang
         // menjumlahkan adalah SUM() di MySQL, bukan PHP.

@@ -44,6 +44,7 @@ use App\Http\Controllers\Api\N8n\JobController as N8nJobController;
 use App\Http\Controllers\Api\N8n\LlmController as N8nLlmController;
 use App\Http\Controllers\Api\N8n\GerbangController;
 use App\Http\Controllers\Api\KantorAi\ApprovalController as KantorAiApprovalController;
+use App\Http\Controllers\Api\KantorAi\PapanController as KantorAiPapanController;
 
 /*
 |--------------------------------------------------------------------------
@@ -334,6 +335,8 @@ Route::middleware('n8n.key')->prefix('n8n')->group(function () {
 // mematikan frontend yang sudah jalan (D-025). Dicatat di docs/BACKLOG.md.
 
 Route::prefix('kantor-ai')->group(function () {
+    Route::get('karyawan', [KantorAiPapanController::class, 'karyawan']);
+    Route::get('jobs', [KantorAiPapanController::class, 'jobs']);
     Route::get('approvals', [KantorAiApprovalController::class, 'index']);
     Route::get('approvals/{id}', [KantorAiApprovalController::class, 'show']);
     Route::post('approvals/{id}/putuskan', [KantorAiApprovalController::class, 'putuskan']);

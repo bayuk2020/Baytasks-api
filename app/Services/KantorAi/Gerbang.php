@@ -240,7 +240,7 @@ class Gerbang
      * datang di milidetik yang sama tetap hanya menghasilkan satu job.
      * SELECT-lalu-INSERT akan lolos dua-duanya.
      *
-     * @return array{0: AiJob, 1: bool}  bool = true kalau jobnya baru
+     * @return array{0: AiJob, 1: bool} bool = true kalau jobnya baru
      */
     private function jobDedupe(AiEmployee $karyawan, string $dedupe, array $p): array
     {
@@ -698,7 +698,7 @@ class Gerbang
 
         $teks = "Minta izin kirim WhatsApp.\nKe: ".($kontak !== '' ? $kontak : '(belum jelas)')
             ."\nIsi: ".$isi
-            ."\n\nBerlaku ".Approval::JAM_KEDALUWARSA." jam. Bisa juga diputuskan dari halaman Kantor AI di BayTasks.";
+            ."\n\nBerlaku ".Approval::JAM_KEDALUWARSA.' jam. Bisa juga diputuskan dari halaman Kantor AI di BayTasks.';
 
         $kirim = $this->tg->kirimPesan($teks, $chatId, $karyawan->code, [[
             ['text' => 'Kirim', 'callback_data' => 'a|ya|'.$approval->id],

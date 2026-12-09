@@ -63,7 +63,7 @@ class BudgetLlm
 
         $pesan = sprintf(
             "Budget LLM harian habis.\nTerpakai: \$%.5f dari \$%.2f.\n"
-                ."Semua karyawan AI pindah ke provider gratis sampai besok.",
+                .'Semua karyawan AI pindah ke provider gratis sampai besok.',
             $detail['terpakai_usd'],
             $detail['batas_usd']
         );

@@ -218,7 +218,7 @@ class Ingatan
 
         $buang = AiNote::query()
             ->where('employee_id', $karyawan->id)
-            ->orderByRaw("CASE WHEN sumber = ? THEN 0 ELSE 1 END", [AiNote::SUMBER_KARYAWAN])
+            ->orderByRaw('CASE WHEN sumber = ? THEN 0 ELSE 1 END', [AiNote::SUMBER_KARYAWAN])
             ->orderBy('bobot')
             ->orderByRaw('COALESCE(dipakai_terakhir, created_at)')
             ->limit($jumlah - AiNote::BATAS_SIMPAN)

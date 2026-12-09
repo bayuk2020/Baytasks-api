@@ -161,6 +161,81 @@ class TelegramKantorAi
     /**
      * @return array{ok: bool, http: int, hasil: array}
      */
+    /**
+     * Kirim satu foto dengan keterangan (FASE 4).
+     *
+     * Beda jalur dari `kirimPesan`: Telegram menerima berkas lewat
+     * multipart/form-data, bukan JSON, jadi tidak bisa lewat `panggil()`.
+     *
+     * Dua batas Telegram yang ditangani di sini, bukan dibiarkan jadi error
+     * yang membingungkan:
+     *   - foto maksimal 10 MB lewat `sendPhoto`; yang lebih besar dikirim
+     *     sebagai dokumen (`sendDocument`, batas 50 MB) supaya tetap sampai.
+     *   - `caption` maksimal 1024 karakter; yang lebih panjang dipotong di
+     *     sini dan sisanya tanggung jawab pemanggil (biasanya dikirim
+     *     sebagai pesan teks terpisah sesudahnya).
+     *
+     * @return array{ok: bool, message_id: ?int, http: int, sebagai: string}
+     */
+    public function kirimFoto(string $path, string $keterangan = '', ?string $chatId = null, ?string $kode = null): array
+    {
+        $chatId ??= (string) config('kantor_ai.telegram.chat_id', '');
+        $token = $this->token($kode);
+
+        if ($token === '' || $chatId === '' || ! is_file($path)) {
+            Log::warning('[KantorAi] Foto tidak dikirim.', [
+                'kode' => $kode,
+                'ada_token' => $token !== '',
+                'ada_berkas' => is_file($path),
+            ]);
+
+            return ['ok' => false, 'message_id' => null, 'http' => 0, 'sebagai' => ''];
+        }
+
+        $bytes = (int) filesize($path);
+        $sebagai = $bytes > 10 * 1024 * 1024 ? 'document' : 'photo';
+        $metode = $sebagai === 'photo' ? 'sendPhoto' : 'sendDocument';
+
+        $ch = curl_init("https://api.telegram.org/bot{$token}/{$metode}");
+        curl_setopt_array($ch, [
+            CURLOPT_POST => true,
+            CURLOPT_POSTFIELDS => [
+                'chat_id' => $chatId,
+                'caption' => mb_substr($keterangan, 0, 1024),
+                $sebagai => new \CURLFile($path, 'image/png', basename($path)),
+            ],
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_CONNECTTIMEOUT => 10,
+            // Lebih panjang daripada kirim teks: yang naik ratusan KB lewat
+            // sambungan rumah, bukan satu baris JSON.
+            CURLOPT_TIMEOUT => 90,
+        ]);
+
+        $resp = curl_exec($ch);
+        $http = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        $err = curl_error($ch);
+        curl_close($ch);
+
+        if ($http !== 200) {
+            Log::warning('[KantorAi] Telegram menolak foto.', [
+                'http' => $http,
+                'curl' => $err,
+                'resp' => mb_substr((string) $resp, 0, 300),
+            ]);
+
+            return ['ok' => false, 'message_id' => null, 'http' => $http, 'sebagai' => $sebagai];
+        }
+
+        $data = json_decode((string) $resp, true);
+
+        return [
+            'ok' => (bool) ($data['ok'] ?? false),
+            'message_id' => isset($data['result']['message_id']) ? (int) $data['result']['message_id'] : null,
+            'http' => $http,
+            'sebagai' => $sebagai,
+        ];
+    }
+
     private function panggil(string $metode, array $body, ?string $kode, ?string $chatId): array
     {
         $token = $this->token($kode);

@@ -420,7 +420,17 @@ class Ceo
             return false;
         }
 
-        $r = $this->dispatcher->serahTerima($ceo, $step->untuk_code, $step->pesan);
+        // Nomor tujuan dan langkah ikut ke job. Tanpa itu Designer dan
+        // Publisher tidak bisa tahu mereka sedang mengerjakan konten yang
+        // sama, dan baris `ai_contents` tidak punya induk.
+        $r = $this->dispatcher->serahTerima(
+            $ceo,
+            $step->untuk_code,
+            $step->pesan,
+            null,
+            null,
+            ['goal_id' => $step->goal_id, 'step_id' => $step->id],
+        );
 
         if (! $r['ok']) {
             // "nonaktif" dan "tidak ada" BUKAN kegagalan: Designer dan

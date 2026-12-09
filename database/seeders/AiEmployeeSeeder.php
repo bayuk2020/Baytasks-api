@@ -131,28 +131,48 @@ class AiEmployeeSeeder extends Seeder
                 // sendiri begitu barisnya diaktifkan.
                 'code' => 'designer',
                 'name' => 'Designer',
-                'role' => 'Membuat draf konten dan aset visual (Fase 4)',
-                'system_prompt' => 'Nonaktif sampai Fase 4.',
+                'role' => 'Menulis kartu konten HTML+CSS yang dirender jadi PNG',
+                'system_prompt' => \App\Services\KantorAi\SkemaDesainer::systemPrompt(),
                 'model_primary' => 'deepseek-flash',
-                'model_fallback' => 'gemini-3.5-flash-lite',
-                'tools' => [],
+                'model_fallback' => 'openai/gpt-oss-120b',
+                'model_settings' => [
+                    'rantai' => ['deepseek-flash', 'openai/gpt-oss-120b'],
+                    'thinking' => false,
+                    // Lebih longgar daripada Sekretaris: keluarannya satu
+                    // berkas HTML utuh, bukan satu baris JSON pendek.
+                    'batas_total' => 120,
+                    'batas_panggilan' => 90,
+                    // Bukan 0: desain yang identik tiap kali bukan desain.
+                    'temperature' => 0.7,
+                ],
+                'tools' => ['buat_desain'],
+                // Designer tidak mengirim apa pun keluar. Gambarnya hanya
+                // sampai ke Telegram Bayu sendiri.
                 'requires_approval' => false,
-                'is_active' => false,
+                'is_active' => true,
                 'daily_job_limit' => 50,
             ],
             [
                 'code' => 'publisher',
                 'name' => 'Publisher',
-                'role' => 'Menyiapkan dan memposting konten; semua aksi keluar lewat approval (Fase 4)',
-                'system_prompt' => 'Nonaktif sampai Fase 4.',
+                'role' => 'Menyusun caption per platform dan usul jadwal; penerbitan lewat approval',
+                'system_prompt' => \App\Services\KantorAi\SkemaPublisher::systemPrompt(),
                 'model_primary' => 'deepseek-flash',
-                'model_fallback' => 'gemini-3.5-flash-lite',
-                'tools' => [],
+                'model_fallback' => 'openai/gpt-oss-120b',
+                'model_settings' => [
+                    'rantai' => ['deepseek-flash', 'openai/gpt-oss-120b'],
+                    'thinking' => false,
+                    // Lima caption sekaligus, yang terpanjang 3.000 karakter.
+                    'batas_total' => 120,
+                    'batas_panggilan' => 90,
+                    'temperature' => 0.6,
+                ],
+                'tools' => ['siapkan_konten'],
                 // Publisher memposting. Aksi keluar WAJIB lewat approval
                 // (aturan keras #7), jadi ini `true` sejak barisnya dibuat --
                 // bukan nanti waktu FASE 4 sibuk.
                 'requires_approval' => true,
-                'is_active' => false,
+                'is_active' => true,
                 'daily_job_limit' => 50,
             ],
         ];
@@ -174,8 +194,104 @@ class AiEmployeeSeeder extends Seeder
         $this->perbaikiModelUsang();
         $this->perbaikiPromptUsang();
         $this->perbaikiPromptCeo();
+        $this->perbaikiKaryawanFase4();
         $this->perbaikiPengaturanModel();
         $this->perbaikiAlat();
+    }
+
+    /**
+     * Designer dan Publisher: prompt, pengaturan model, alat, dan AKTIFKAN
+     * (FASE 4).
+     *
+     * Dua barisnya sudah dibuat nonaktif di FASE 3 supaya rencana CEO bisa
+     * menyebut kodenya. `firstOrCreate` tidak pernah menyentuh baris lama,
+     * jadi tanpa method ini keduanya tetap nonaktif selamanya dan seluruh
+     * FASE 4 tidak pernah jalan.
+     *
+     * Mengaktifkan baris yang sudah ada memang perubahan keadaan, dan itu
+     * disengaja: FASE 4 memang berarti dua karyawan ini mulai bekerja.
+     * Yang TIDAK disentuh: prompt yang versinya sudah sekarang — kalau Bayu
+     * menyuntingnya sendiri, suntingan itu bertahan.
+     */
+    private function perbaikiKaryawanFase4(): void
+    {
+        $daftar = [
+            'designer' => [
+                'prompt' => \App\Services\KantorAi\SkemaDesainer::systemPrompt(),
+                'versi' => \App\Services\KantorAi\SkemaDesainer::VERSI_PROMPT,
+                'settings' => [
+                    'rantai' => ['deepseek-flash', 'openai/gpt-oss-120b'],
+                    'thinking' => false,
+                    'batas_total' => 120,
+                    'batas_panggilan' => 90,
+                    'temperature' => 0.7,
+                ],
+                'alat' => [\App\Services\KantorAi\Alat::BUAT_DESAIN],
+            ],
+            'publisher' => [
+                'prompt' => \App\Services\KantorAi\SkemaPublisher::systemPrompt(),
+                'versi' => \App\Services\KantorAi\SkemaPublisher::VERSI_PROMPT,
+                'settings' => [
+                    'rantai' => ['deepseek-flash', 'openai/gpt-oss-120b'],
+                    'thinking' => false,
+                    'batas_total' => 120,
+                    'batas_panggilan' => 90,
+                    'temperature' => 0.6,
+                ],
+                'alat' => [\App\Services\KantorAi\Alat::SIAPKAN_KONTEN],
+            ],
+        ];
+
+        foreach ($daftar as $code => $d) {
+            $employee = AiEmployee::where('code', $code)->first();
+
+            if (! $employee) {
+                continue;
+            }
+
+            $ubah = [];
+
+            $lama = (string) $employee->system_prompt;
+            $versiLama = preg_match('/VERSI-PROMPT:\s*(\d+)/', $lama, $m) ? (int) $m[1] : 0;
+
+            if ($versiLama < $d['versi']) {
+                $folder = storage_path('app/kantor-ai');
+
+                if (! is_dir($folder)) {
+                    mkdir($folder, 0775, true);
+                }
+
+                file_put_contents($folder.'/prompt-'.$code.'-lama-'.date('Ymd-His').'.txt', $lama);
+                $ubah['system_prompt'] = $d['prompt'];
+            }
+
+            if ((array) ($employee->model_settings ?? []) === []) {
+                $ubah['model_settings'] = $d['settings'];
+            }
+
+            // Alat hanya DITAMBAH, tidak pernah dikurangi: alat yang Bayu
+            // cabut dengan sengaja tidak boleh dipasang lagi di belakang
+            // punggungnya (pola yang sama dengan perbaikiAlat).
+            $punya = array_values(array_filter((array) ($employee->tools ?? []), 'is_string'));
+            $kurang = array_values(array_diff($d['alat'], $punya));
+
+            if ($kurang !== []) {
+                $ubah['tools'] = array_values(array_merge($punya, $kurang));
+            }
+
+            if (! $employee->is_active) {
+                $ubah['is_active'] = true;
+            }
+
+            if ($ubah === []) {
+                $this->command->line("  = {$code} sudah siap FASE 4");
+
+                continue;
+            }
+
+            $employee->update($ubah);
+            $this->command->info("  ~ {$code}: ".implode(', ', array_keys($ubah)));
+        }
     }
 
     /**

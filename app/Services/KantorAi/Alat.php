@@ -58,6 +58,25 @@ final class Alat
     public const CARI_WEB = 'cari_web';
 
     /**
+     * Membuat desain: HTML+CSS yang dirender jadi PNG (FASE 4).
+     *
+     * Yang memegang alat ini tidak pernah menyentuh berkas maupun browser --
+     * ia hanya menghasilkan HTML. Yang me-render Laravel (PerenderGambar),
+     * dan rendernya tanpa jaringan sama sekali.
+     */
+    public const BUAT_DESAIN = 'buat_desain';
+
+    /**
+     * Menyiapkan konten siap posting: caption per platform + usul jadwal
+     * (FASE 4).
+     *
+     * Alat ini TIDAK memposting. Penerbitannya aksi keluar, jadi lewat
+     * approval (aturan keras #7), dan selama API sosmed belum ada yang
+     * terjadi sesudah disetujui adalah paket dikirim ke Telegram Bayu.
+     */
+    public const SIAPKAN_KONTEN = 'siapkan_konten';
+
+    /**
      * `type` hasil model -> alat yang wajib dimiliki karyawan.
      *
      * `ngobrol` dan `ambigu` sengaja TIDAK ada di sini: dua-duanya hanya
@@ -72,6 +91,8 @@ final class Alat
         'idea' => self::CREATE_IDEA,
         'wa' => self::KIRIM_WA,
         'serah-terima' => self::SERAH_TERIMA,
+        'desain' => self::BUAT_DESAIN,
+        'konten' => self::SIAPKAN_KONTEN,
     ];
 
     /** Nama alat -> keterangan singkat, untuk kartu karyawan di halaman Kantor AI. */
@@ -83,6 +104,8 @@ final class Alat
         self::SERAH_TERIMA => 'Serah terima ke karyawan lain',
         self::BACA_BAYTASKS => 'Baca BayTasks',
         self::CARI_WEB => 'Cari web',
+        self::BUAT_DESAIN => 'Buat desain (render PNG)',
+        self::SIAPKAN_KONTEN => 'Siapkan konten (lewat approval)',
     ];
 
     /** Alat yang perlu diminta untuk satu `type` hasil, atau null kalau tidak perlu. */

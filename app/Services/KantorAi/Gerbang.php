@@ -2,6 +2,7 @@
 
 namespace App\Services\KantorAi;
 
+use App\Models\AiContent;
 use App\Models\AiEmployee;
 use App\Models\AiJob;
 use App\Models\AiMessage;
@@ -46,6 +47,7 @@ class Gerbang
         private Ingatan $ingatan,
         private Penangkap $penangkap,
         private TelegramKantorAi $tg,
+        private PerenderGambar $perender,
     ) {}
 
     // =================================================================
@@ -555,6 +557,14 @@ class Gerbang
             return $this->keluarWa($karyawan, $job, $chatId, $hasil, $pesan);
         }
 
+        if ($tipe === 'desain') {
+            return $this->keluarDesain($karyawan, $job, $chatId, $hasil);
+        }
+
+        if ($tipe === 'konten') {
+            return $this->keluarKonten($karyawan, $job, $chatId, $hasil);
+        }
+
         $simpan = $this->simpan($karyawan, $job, $hasil, $pesan, $modelUsed);
 
         $this->balasDanCatat($karyawan, $job, $chatId, $simpan['balasan']);
@@ -656,6 +666,222 @@ class Gerbang
             'tipe' => 'ambigu',
             'balasan' => $teks,
             'message_id' => $kirim['message_id'],
+        ]];
+    }
+
+    /**
+     * `desain` — Designer menulis HTML, Laravel yang me-render (FASE 4).
+     *
+     * HTML selalu disimpan, bahkan ketika rendernya gagal. Itu disengaja:
+     * yang mahal adalah panggilan modelnya, bukan rendernya, jadi render
+     * yang gagal karena browsernya sibuk tidak boleh membuat pekerjaan model
+     * hilang. Baris `ai_contents`-nya tetap ada dan bisa dirender ulang
+     * gratis.
+     */
+    private function keluarDesain(AiEmployee $karyawan, AiJob $job, string $chatId, array $hasil): array
+    {
+        $d = SkemaDesainer::periksa($hasil);
+
+        if (! $d['ok']) {
+            $this->tutupJob($job, AiJob::STATUS_FAILED, ['desain' => ['alasan' => $d['alasan']]], $d['alasan']);
+            $this->balasDanCatat($karyawan, $job, $chatId, 'Desain gagal: '.$d['alasan']);
+
+            return ['http' => 422, 'body' => ['success' => false, 'tipe' => 'desain', 'message' => $d['alasan']]];
+        }
+
+        $input = (array) ($job->input ?? []);
+
+        $konten = AiContent::create([
+            'goal_id' => ($input['goal_id'] ?? null) ?: null,
+            'step_id' => ($input['step_id'] ?? null) ?: null,
+            'job_id' => $job->id,
+            'employee_id' => $karyawan->id,
+            'judul' => $d['title'],
+            'konsep' => $d['konsep'],
+            'html' => $d['html'],
+            'status' => AiContent::STATUS_DRAF,
+        ]);
+
+        $render = $this->perender->render(
+            $d['html'],
+            'konten-'.$konten->id,
+            $d['lebar'],
+            $d['tinggi'],
+        );
+
+        if (! $render['ok']) {
+            $konten->update(['status' => AiContent::STATUS_GAGAL, 'alasan' => $render['error']]);
+
+            $this->tutupJob($job, AiJob::STATUS_FAILED, [
+                'type' => 'desain',
+                'title' => $d['title'],
+                'konten_id' => $konten->id,
+                'render' => ['ok' => false, 'error' => $render['error']],
+            ], 'render gagal: '.$render['error']);
+
+            $this->balasDanCatat(
+                $karyawan, $job, $chatId,
+                'Desain "'.$d['title'].'" sudah jadi tapi rendernya gagal: '.$render['error']
+                    ."\nHTML-nya tersimpan (konten #".$konten->id.'), jadi bisa dirender ulang tanpa memanggil model lagi.'
+            );
+
+            return ['http' => 500, 'body' => [
+                'success' => false,
+                'tipe' => 'desain',
+                'konten_id' => $konten->id,
+                'message' => $render['error'],
+            ]];
+        }
+
+        $konten->update([
+            'gambar_path' => $render['path'],
+            'gambar_bytes' => $render['bytes'],
+            'gambar_lebar' => $render['lebar'],
+            'gambar_tinggi' => $render['tinggi'],
+            'render_ms' => $render['ms'],
+        ]);
+
+        $keterangan = 'Desain: '.$d['title'].($d['konsep'] !== '' ? "\n".$d['konsep'] : '');
+
+        if ($d['peringatan'] !== []) {
+            $keterangan .= "\n\nCatatan: ".implode('; ', $d['peringatan']);
+        }
+
+        $this->tg->kirimFoto($render['path'], $keterangan, $chatId, $karyawan->code);
+
+        $this->tutupJob($job, AiJob::STATUS_DONE, [
+            'type' => 'desain',
+            'title' => $d['title'],
+            'konten_id' => $konten->id,
+            'render' => [
+                'ok' => true,
+                'bytes' => $render['bytes'],
+                'ukuran' => $render['lebar'].'x'.$render['tinggi'],
+                'ms' => $render['ms'],
+            ],
+            'peringatan' => $d['peringatan'],
+        ]);
+
+        // Dicatat di ingatan sebagai teks, bukan gambar: yang perlu diingat
+        // karyawan adalah APA yang dibuat, dan gambarnya sudah ada barisnya.
+        $this->ingatanKeluar($karyawan, $job, $chatId, 'Desain selesai: '.$d['title']);
+
+        return ['http' => 200, 'body' => [
+            'success' => true,
+            'tipe' => 'desain',
+            'konten_id' => $konten->id,
+            'render_ms' => $render['ms'],
+            'peringatan' => $d['peringatan'],
+        ]];
+    }
+
+    /**
+     * `konten` — Publisher menyusun caption, lalu MINTA IZIN (FASE 4).
+     *
+     * Penerbitan adalah aksi keluar, jadi wajib lewat approval (aturan keras
+     * #7). Selama API sosmed belum ada, yang terjadi sesudah disetujui adalah
+     * paket siap posting dikirim ke Telegram — dan approval-nya tetap nyata,
+     * bukan formalitas: tanpa persetujuan Bayu, tidak ada paket yang keluar.
+     */
+    private function keluarKonten(AiEmployee $karyawan, AiJob $job, string $chatId, array $hasil): array
+    {
+        $k = SkemaPublisher::periksa($hasil);
+
+        if (! $k['ok']) {
+            $this->tutupJob($job, AiJob::STATUS_FAILED, ['konten' => ['alasan' => $k['alasan']]], $k['alasan']);
+            $this->balasDanCatat($karyawan, $job, $chatId, 'Caption gagal disusun: '.$k['alasan']);
+
+            return ['http' => 422, 'body' => ['success' => false, 'tipe' => 'konten', 'message' => $k['alasan']]];
+        }
+
+        $input = (array) ($job->input ?? []);
+        $goalId = (int) ($input['goal_id'] ?? 0);
+
+        // Caption menempel ke desain yang sudah ada kalau tujuannya sama.
+        // Kalau tidak ada, konten berdiri sendiri tanpa gambar -- tetap
+        // berguna, dan jelas kelihatan di paketnya.
+        $konten = $goalId > 0
+            ? AiContent::where('goal_id', $goalId)->where('status', AiContent::STATUS_DRAF)->orderByDesc('id')->first()
+            : null;
+
+        if (! $konten) {
+            $konten = AiContent::create([
+                'goal_id' => $goalId ?: null,
+                'step_id' => ($input['step_id'] ?? null) ?: null,
+                'job_id' => $job->id,
+                'employee_id' => $karyawan->id,
+                'judul' => $k['title'],
+                'status' => AiContent::STATUS_DRAF,
+            ]);
+        }
+
+        $konten->update([
+            'caption' => $k['caption'],
+            'hashtag' => $k['hashtag'],
+            'jadwal_at' => $k['jadwal'],
+            'status' => AiContent::STATUS_MENUNGGU,
+        ]);
+
+        $approval = Approval::create([
+            'job_id' => $job->id,
+            'summary' => mb_substr('Terbitkan konten: '.$konten->judul, 0, 255),
+            'payload' => [
+                'aksi' => 'terbit',
+                'konten_id' => $konten->id,
+                // Caption TIDAK disalin ke sini: dibaca ulang dari
+                // `ai_contents` saat disetujui, supaya suntingan Bayu di
+                // BayTasks ikut terpakai dan tidak ada salinan yang menua.
+            ],
+            'status' => Approval::STATUS_PENDING,
+            'expires_at' => WaktuKantorAi::untukDatabase(
+                WaktuKantorAi::sekarang()->addHours(Approval::JAM_KEDALUWARSA)
+            ),
+            'tg_chat_id' => $chatId,
+        ]);
+
+        $konten->update(['approval_id' => $approval->id]);
+
+        $ringkas = 'Minta izin terbitkan konten.'
+            ."\n".$konten->judul
+            .($konten->punyaGambar() ? "\nGambar: ada" : "\nGambar: BELUM ADA")
+            .($k['jadwal'] ? "\nUsul terbit: ".substr((string) $k['jadwal'], 0, 16).' WIB' : '')
+            ."\nCaption: ".implode(', ', array_keys($k['caption']));
+
+        if ($k['dipotong'] !== []) {
+            $ringkas .= "\nDipotong karena lewat batas: ".implode(', ', $k['dipotong']);
+        }
+
+        if ($k['kosong'] !== []) {
+            $ringkas .= "\nTidak diisi: ".implode(', ', $k['kosong']);
+        }
+
+        $ringkas .= "\n\nBerlaku ".Approval::JAM_KEDALUWARSA
+            .' jam. Bisa juga diputuskan dari halaman Kantor AI di BayTasks.';
+
+        $kirim = $this->tg->kirimPesan($ringkas, $chatId, $karyawan->code, [[
+            ['text' => 'Terbitkan', 'callback_data' => 'a|ya|'.$approval->id],
+            ['text' => 'Jangan', 'callback_data' => 'a|tidak|'.$approval->id],
+        ]]);
+
+        if ($kirim['message_id'] !== null) {
+            $approval->update(['tg_message_id' => $kirim['message_id']]);
+        }
+
+        $this->tandaiJob($job, AiJob::STATUS_WAITING_APPROVAL, [
+            'type' => 'konten',
+            'title' => $konten->judul,
+            'konten_id' => $konten->id,
+            'approval_id' => $approval->id,
+            'dipotong' => $k['dipotong'],
+            'kosong' => $k['kosong'],
+        ]);
+
+        return ['http' => 200, 'body' => [
+            'success' => true,
+            'tipe' => 'konten',
+            'konten_id' => $konten->id,
+            'approval_id' => $approval->id,
+            'balasan' => $ringkas,
         ]];
     }
 
@@ -827,6 +1053,27 @@ class Gerbang
     // =================================================================
     // BANTU
     // =================================================================
+
+    /**
+     * Catat ke ingatan TANPA mengirim pesan teks.
+     *
+     * Dipakai jalur desain: fotonya sudah dikirim dengan keterangannya
+     * sendiri, jadi mengirim pesan teks lagi hanya membuat ponsel berbunyi
+     * dua kali untuk satu pekerjaan.
+     */
+    private function ingatanKeluar(AiEmployee $karyawan, AiJob $job, string $chatId, string $teks): void
+    {
+        [$channel, $chatKey] = Ingatan::koordinat((array) ($job->input ?? []));
+
+        $this->ingatan->catatPesan(
+            $karyawan,
+            $channel,
+            $chatKey !== '' ? $chatKey : $chatId,
+            AiMessage::ROLE_KARYAWAN,
+            $teks,
+            $job->id,
+        );
+    }
 
     private function balasDanCatat(AiEmployee $karyawan, AiJob $job, string $chatId, string $teks): void
     {

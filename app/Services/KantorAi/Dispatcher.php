@@ -2,6 +2,7 @@
 
 namespace App\Services\KantorAi;
 
+use App\Models\AiContent;
 use App\Models\AiEmployee;
 use App\Models\AiJob;
 use App\Models\AiMessage;
@@ -239,6 +240,7 @@ class Dispatcher
         string $pesan,
         ?AiJob $jobInduk = null,
         ?\DateTimeInterface $jadwal = null,
+        array $tambahan = [],
     ): array {
         // Izin ada di PENGIRIM, bukan penerima: karyawan yang tidak punya
         // alat serah terima tidak boleh membuat pekerjaan untuk orang lain,
@@ -267,7 +269,10 @@ class Dispatcher
             'source' => 'serah-terima',
             'status' => AiJob::STATUS_QUEUED,
             'scheduled_at' => $jadwal ? WaktuKantorAi::untukDatabase($jadwal) : null,
-            'input' => [
+            // `$tambahan` di DEPAN supaya kunci di bawah selalu menang:
+            // pemanggil boleh menitipkan goal_id/step_id, tapi tidak boleh
+            // menimpa rute, pengirim, atau tujuan chat.
+            'input' => $tambahan + [
                 'rute' => 'serah-terima',
                 'dari' => $dari->code,
                 'pesan' => mb_substr($pesan, 0, 2000),
@@ -318,9 +323,63 @@ class Dispatcher
             'status' => $job->status,
             'chat_id' => $chatId,
             'pesan' => $pesan,
-            'isi_pengguna' => SkemaSekretaris::isiPengguna($pesan, null, $blok['teks']),
+            'isi_pengguna' => $this->isiPengguna($karyawan, $job, $pesan, $blok['teks']),
             'ingatan' => ['catatan' => $blok['jumlah_catatan'], 'riwayat' => $blok['jumlah_riwayat']],
         ];
+    }
+
+    /**
+     * Bagian DINAMIS prompt, sesuai karyawannya (FASE 4).
+     *
+     * Sampai FASE 3 semua karyawan memakai bentuk Sekretaris, dan itu benar
+     * selama semuanya mengubah pesan jadi tugas. Designer dan Publisher
+     * bukan itu: Designer butuh brand kit, Publisher butuh tahu desain mana
+     * yang sedang ia tulis caption-nya.
+     *
+     * Bagian STATIS-nya tetap dari `ai_employees.system_prompt` masing-masing,
+     * jadi tidak ada prompt yang di-hardcode di sini.
+     */
+    private function isiPengguna(AiEmployee $karyawan, AiJob $job, string $pesan, string $ingatan): string
+    {
+        return match ($karyawan->code) {
+            'designer' => SkemaDesainer::isiPengguna($pesan, null, $ingatan),
+            'publisher' => SkemaPublisher::isiPengguna(
+                $pesan.$this->blokDesain($job),
+                null,
+                $ingatan,
+            ),
+            default => SkemaSekretaris::isiPengguna($pesan, null, $ingatan),
+        };
+    }
+
+    /**
+     * Desain yang sedang menunggu caption, kalau ada.
+     *
+     * Tanpa ini Publisher menulis caption untuk sesuatu yang tidak pernah ia
+     * lihat: langkah dari CEO berbunyi "tulis caption berdasarkan visual dari
+     * designer", dan visualnya ada di baris `ai_contents`, bukan di teks
+     * langkahnya.
+     */
+    private function blokDesain(AiJob $job): string
+    {
+        $goalId = (int) (($job->input['goal_id'] ?? 0));
+
+        if ($goalId <= 0) {
+            return '';
+        }
+
+        $konten = AiContent::where('goal_id', $goalId)
+            ->where('status', AiContent::STATUS_DRAF)
+            ->orderByDesc('id')
+            ->first();
+
+        if (! $konten) {
+            return '';
+        }
+
+        return "\n\nDesain yang perlu caption:\n"
+            .'- judul: '.$konten->judul
+            .($konten->konsep ? "\n".'- konsep: '.$konten->konsep : '');
     }
 
     /**

@@ -182,6 +182,24 @@ return [
     |
     | `laporan_jam` dan `laporan_menit` adalah jam laporan harian dalam WIB.
     */
+    /*
+    |----------------------------------------------------------------------
+    | Render gambar (FASE 4)
+    |----------------------------------------------------------------------
+    |
+    | PLAN menyebut Playwright. Playwright tidak terpasang dan sandbox
+    | memblokir pemasangan software, sementara Chrome dan Edge dua-duanya
+    | sudah ada di Windows ini dan `--screenshot` bawaannya menghasilkan PNG
+    | yang benar. Jadi yang dipakai itu (D-070).
+    |
+    | `browser` kosong = cari sendiri: Chrome dulu, Edge cadangan. Isi hanya
+    | kalau browsernya di tempat yang tidak biasa.
+    */
+    'render' => [
+        'browser' => env('KANTOR_AI_BROWSER', ''),
+        'batas_detik' => (int) env('KANTOR_AI_RENDER_BATAS', 60),
+    ],
+
     'ceo' => [
         'maks_putaran' => (int) env('KANTOR_AI_CEO_MAKS_PUTARAN', 5),
         'jeda_putaran_menit' => (int) env('KANTOR_AI_CEO_JEDA_MENIT', 30),

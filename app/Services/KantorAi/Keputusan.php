@@ -2,8 +2,10 @@
 
 namespace App\Services\KantorAi;
 
+use App\Models\AiContent;
 use App\Models\AiJob;
 use App\Models\Approval;
+use App\Support\WaktuKantorAi;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 
@@ -93,8 +95,13 @@ class Keputusan
     private function jalankan(Approval $approval): string
     {
         $p = (array) ($approval->payload ?? []);
+        $aksi = (string) ($p['aksi'] ?? '');
 
-        if (($p['aksi'] ?? '') !== 'wa') {
+        if ($aksi === 'terbit') {
+            return $this->terbitkan($approval, $p);
+        }
+
+        if ($aksi !== 'wa') {
             return 'Disetujui. Tidak ada aksi otomatis untuk jenis ini.';
         }
 
@@ -111,6 +118,66 @@ class Keputusan
         $link = 'https://wa.me/'.$nomor.'?text='.rawurlencode($isi);
 
         return "Disetujui. Tinggal klik ini untuk membuka WhatsApp ke {$kontak}:\n".$link;
+    }
+
+    /**
+     * Konten yang disetujui: kirim paket siap posting (FASE 4).
+     *
+     * API sosmed belum ada, jadi "terbit" hari ini berarti gambar dan caption
+     * sampai ke Telegram Bayu dalam satu paket yang tinggal disalin. Begitu
+     * Meta Graph API dipasang (C1), yang berubah hanya isi method ini —
+     * pintu approval, bentuk payload, dan jalur Publisher tidak tersentuh.
+     *
+     * Caption dibaca ULANG dari `ai_contents`, bukan dari payload approval:
+     * kalau Bayu menyunting caption di BayTasks sebelum menyetujui, yang
+     * terkirim harus suntingannya, bukan salinan yang menua di JSON. Pola
+     * yang sama dengan nomor WhatsApp di jalur `wa`.
+     *
+     * @param  array<string, mixed>  $p
+     */
+    private function terbitkan(Approval $approval, array $p): string
+    {
+        $konten = AiContent::find((int) ($p['konten_id'] ?? 0));
+
+        if (! $konten) {
+            return 'Disetujui, tapi barisnya sudah tidak ada di BayTasks.';
+        }
+
+        $kode = $this->kodeKaryawan($approval);
+        $chat = (string) ($approval->tg_chat_id ?: config('kantor_ai.telegram.chat_id', ''));
+
+        $teks = SkemaPublisher::paket(
+            (string) $konten->judul,
+            (array) ($konten->caption ?? []),
+            (array) ($konten->hashtag ?? []),
+            $konten->jadwal_at?->format('Y-m-d H:i:s'),
+        );
+
+        $adaGambar = $konten->punyaGambar();
+
+        if ($adaGambar) {
+            // Gambar dulu, lalu caption sebagai pesan terpisah. Caption
+            // Telegram dibatasi 1024 karakter, sementara caption Instagram
+            // saja boleh 2200 -- menempelkannya ke foto akan memotong
+            // justru bagian yang mau Bayu salin.
+            $this->tg->kirimFoto(
+                (string) $konten->gambar_path,
+                'Terbit: '.$konten->judul,
+                $chat,
+                $kode,
+            );
+        }
+
+        $this->tg->kirimPesan($teks, $chat, $kode);
+
+        $konten->update([
+            'status' => AiContent::STATUS_TERKIRIM,
+            'terkirim_at' => WaktuKantorAi::untukDatabase(WaktuKantorAi::sekarang()),
+        ]);
+
+        return 'Disetujui. Paket siap posting sudah dikirim'
+            .($adaGambar ? ' (gambar + caption).' : ' (caption saja, gambarnya tidak ada).')
+            .' API sosmed belum dipasang, jadi penerbitannya masih manual.';
     }
 
     /**

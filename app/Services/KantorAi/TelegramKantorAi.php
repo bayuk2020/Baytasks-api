@@ -55,11 +55,25 @@ class TelegramKantorAi
      */
     public function token(?string $kode = null): string
     {
-        if ($kode !== null && $kode !== '') {
-            return (string) config('kantor_ai.bot.'.strtolower($kode).'.token', '');
+        $bawaan = (string) config('kantor_ai.telegram.token', '');
+
+        if ($kode === null || $kode === '') {
+            return $bawaan;
         }
 
-        return (string) config('kantor_ai.telegram.token', '');
+        // Karyawan tanpa tokennya sendiri DIAM. Tidak ada cadangan, dan itu
+        // disengaja: `kantor_ai.telegram.token` jatuh ke `TELEGRAM_BOT_TOKEN`
+        // — bot PRODUKSI — kalau `KANTOR_AI_TELEGRAM_TOKEN` kosong, dan di
+        // mesin ini memang kosong. Cadangan apa pun di sini berarti karyawan
+        // mengirim dari bot produksi, yang dilarang (aturan keras #5,
+        // D-027). Itu sudah pernah terjadi dua kali di FASE 2.
+        //
+        // Harganya nyata dan harus disebut: approval bisa tercatat `pending`
+        // selama 72 jam tanpa Bayu pernah melihatnya — terjadi pada approval
+        // #131 (publisher, aksi `terbit`). Jalan keluarnya BUKAN melonggarkan
+        // aturan ini, tapi mengisi `KANTOR_AI_TELEGRAM_TOKEN` dengan token
+        // bot TEST (C1 FASE 4), lalu `kantor-ai:kirim-ulang-approval`.
+        return (string) config('kantor_ai.bot.'.strtolower($kode).'.token', '');
     }
 
     /** Secret webhook yang sah untuk satu karyawan. */

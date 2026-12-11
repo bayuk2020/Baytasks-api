@@ -344,7 +344,7 @@ class KantorAiLlmTest extends TestCase
     public function test_karyawan_tanpa_schema_tidak_divalidasi_sebagai_sekretaris(): void
     {
         // Karyawan yang codenya bukan `sekretaris` tidak punya entri schema,
-        // jadi jawabannya dikembalikan mentah tanpa whitelist.
+        // jadi jawabannya TIDAK dilewatkan whitelist SkemaSekretaris.
         $e = $this->karyawan();
         $this->palsu([['apa' => 'saja']]);
 
@@ -352,8 +352,30 @@ class KantorAiLlmTest extends TestCase
             'employee_code' => $e->code, 'pesan' => 'apa saja',
         ], $this->header())->assertOk();
 
+        // Tanpa `type`, Laravel tidak tahu ini perbuatan apa, jadi `hasil`
+        // tetap kosong dan jawabannya disimpan apa adanya di `mentah`
+        // sebagai TEKS -- bukan array (D-070 bagian 8). Dulu `mentah` diisi
+        // array yang sudah diurai, jadi jawaban yang gagal diurai hilang
+        // tanpa jejak.
         $this->assertNull($r->json('hasil'));
-        $this->assertSame(['apa' => 'saja'], $r->json('mentah'));
+        $this->assertSame('{"apa":"saja"}', $r->json('mentah'));
+    }
+
+    public function test_karyawan_tanpa_schema_dengan_type_mendapat_hasil_apa_adanya(): void
+    {
+        // FASE 4: Designer dan Publisher tidak punya entri schema, tapi
+        // jawabannya tetap harus sampai ke pintu keluar. Yang memeriksanya
+        // SkemaDesainer/SkemaPublisher di pintu keluar, bukan di sini.
+        $e = $this->karyawan();
+        $this->palsu([['type' => 'desain', 'title' => 'Kartu', 'html' => '<html></html>']]);
+
+        $r = $this->postJson('/api/n8n/llm', [
+            'employee_code' => $e->code, 'pesan' => 'bikin kartu',
+        ], $this->header())->assertOk();
+
+        $this->assertSame('desain', $r->json('hasil.type'));
+        $this->assertSame('<html></html>', $r->json('hasil.html'));
+        $this->assertNull($r->json('mentah'), 'yang sudah terurai tidak perlu disalin dua kali');
     }
 
     public function test_job_yang_sudah_dijawab_tidak_dibayar_dua_kali(): void

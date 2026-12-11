@@ -18,7 +18,7 @@ use App\Models\AiBrandKit;
  */
 final class SkemaDesainer
 {
-    public const VERSI_PROMPT = 1;
+    public const VERSI_PROMPT = 2;
 
     /** Ukuran yang boleh diminta model, dan piksel masing-masing. */
     public const UKURAN = [
@@ -56,6 +56,10 @@ final class SkemaDesainer
               teks.
             - Jangan menulis nomor HP, harga yang kamu karang sendiri, atau
               klaim yang tidak ada di bahan.
+            - Tulis CSS-nya RAPAT: satu baris per aturan, tanpa indentasi,
+              tanpa baris kosong, tanpa komentar. Jatahmu terbatas, dan
+              jawaban yang terpotong di tengah tidak bisa dipakai sama
+              sekali. Lebih baik kartunya sederhana dan utuh.
 
             JAWAB SELALU DENGAN SATU OBJEK JSON, tanpa teks lain, tanpa pagar
             kode:

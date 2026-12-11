@@ -1,0 +1,98 @@
+<?php
+
+namespace App\Console\Commands;
+
+use App\Models\AiContent;
+use App\Models\Approval;
+use App\Services\KantorAi\SkemaPublisher;
+use App\Services\KantorAi\TelegramKantorAi;
+use Illuminate\Console\Command;
+
+/**
+ * Kirim ulang satu approval yang pesannya tidak pernah sampai (FASE 4).
+ *
+ * Ada karena kegagalan yang nyata: approval bisa tercatat `pending` lengkap
+ * dengan kedaluwarsa 72 jam sementara pesannya tidak pernah terkirim —
+ * waktu itu karena tidak ada token bot yang boleh dipakai. Tanpa perintah
+ * ini, satu-satunya jalan adalah menjalankan ulang seluruh job dan membayar
+ * modelnya lagi untuk pekerjaan yang sudah selesai.
+ *
+ * Perintah ini TIDAK memutuskan apa pun. Ia hanya mengantar ulang pesan dan
+ * tombolnya; keputusannya tetap milik Bayu.
+ */
+class KantorAiKirimUlangApproval extends Command
+{
+    protected $signature = 'kantor-ai:kirim-ulang-approval {id : nomor approval}';
+
+    protected $description = 'Kirim ulang pesan approval yang belum sampai ke Telegram';
+
+    public function handle(TelegramKantorAi $tg): int
+    {
+        $approval = Approval::with('job.employee')->find((int) $this->argument('id'));
+
+        if (! $approval) {
+            $this->error('Approval tidak ada.');
+
+            return self::FAILURE;
+        }
+
+        if ($approval->status !== Approval::STATUS_PENDING) {
+            $this->error('Approval sudah '.$approval->status.'. Tidak dikirim ulang.');
+
+            return self::FAILURE;
+        }
+
+        $kode = $approval->job?->employee?->code;
+        $chat = (string) ($approval->tg_chat_id ?: config('kantor_ai.telegram.chat_id', ''));
+
+        if ($tg->token($kode) === '') {
+            $this->error('Belum ada token bot yang boleh dipakai untuk "'.($kode ?? '-').'".');
+            $this->line('Isi KANTOR_AI_TELEGRAM_TOKEN dengan token bot TEST di .env, lalu ulangi.');
+
+            return self::FAILURE;
+        }
+
+        $p = (array) ($approval->payload ?? []);
+        $konten = ($p['aksi'] ?? '') === 'terbit'
+            ? AiContent::find((int) ($p['konten_id'] ?? 0))
+            : null;
+
+        // Gambarnya ikut kalau ada: approval "terbitkan konten" tanpa
+        // kontennya hanya pertanyaan yang tidak bisa dijawab.
+        if ($konten && $konten->punyaGambar()) {
+            $tg->kirimFoto((string) $konten->gambar_path, 'Konten: '.$konten->judul, $chat, $kode);
+        }
+
+        $teks = $approval->summary.PHP_EOL.PHP_EOL;
+
+        if ($konten) {
+            $teks .= SkemaPublisher::paket(
+                (string) $konten->judul,
+                (array) ($konten->caption ?? []),
+                (array) ($konten->hashtag ?? []),
+                $konten->jadwal_at?->format('Y-m-d H:i:s'),
+            ).PHP_EOL.PHP_EOL;
+        }
+
+        $teks .= 'Berlaku sampai '.$approval->expires_at.'.';
+
+        $kirim = $tg->kirimPesan($teks, $chat, $kode, [[
+            ['text' => 'Terbitkan', 'callback_data' => 'a|ya|'.$approval->id],
+            ['text' => 'Jangan', 'callback_data' => 'a|tidak|'.$approval->id],
+        ]]);
+
+        if (! ($kirim['ok'] ?? false)) {
+            $this->error('Telegram menolak: HTTP '.($kirim['http'] ?? 0));
+
+            return self::FAILURE;
+        }
+
+        if ($kirim['message_id'] !== null) {
+            $approval->update(['tg_message_id' => $kirim['message_id']]);
+        }
+
+        $this->info('Terkirim. message_id '.($kirim['message_id'] ?? '-').'.');
+
+        return self::SUCCESS;
+    }
+}

@@ -57,6 +57,13 @@ class LlmService
         $batasTotal = (int) ($set['batas_total'] ?? config('kantor_ai.batas.total', 45));
         $batasPanggilan = (int) ($set['batas_panggilan'] ?? config('kantor_ai.batas.panggilan', 20));
         $thinking = (bool) ($set['thinking'] ?? false);
+
+        // Batas token KELUAR, per karyawan. Dulu 1024 untuk semua, dan itu
+        // memotong jawaban Designer di tengah CSS: terukur, jawaban berhenti
+        // di 2.642 karakter tanpa penutup, jadi JSON-nya tidak bisa diurai
+        // dan pekerjaan yang sudah dibayar hilang. Sekretaris tetap 1024
+        // (jawabannya satu baris), Designer 4096.
+        $this->batasKeluar = max(256, (int) ($set['batas_keluar'] ?? 1024));
         $suhu = array_key_exists('temperature', $set) ? (float) $set['temperature'] : 0.0;
 
         $this->deadline = microtime(true) + $batasTotal;
@@ -479,10 +486,82 @@ class LlmService
         if (preg_match('/\{.*\}/s', (string) $t, $m)) {
             $j = json_decode($m[0], true);
 
-            return is_array($j) ? $j : null;
+            if (is_array($j)) {
+                return $j;
+            }
+
+            $t = $m[0];
         }
 
-        return null;
+        // Baris baru TELANJANG di dalam string. JSON melarangnya, tapi model
+        // tetap menulisnya begitu nilainya panjang dan berbaris banyak --
+        // HTML dari Designer hampir selalu begitu. Terukur: job designer
+        // #1482 kehilangan jawaban yang benar gara-gara ini.
+        //
+        // Diperbaiki, bukan dibiarkan, karena yang hilang adalah pekerjaan
+        // yang SUDAH dibayar: satu panggilan model yang jawabannya benar
+        // tapi kutipannya tidak sah.
+        $j = json_decode($this->rapikanBarisBaru((string) $t), true);
+
+        return is_array($j) ? $j : null;
+    }
+
+    /**
+     * Ubah baris baru telanjang di dalam string JSON jadi `\n`.
+     *
+     * Jalan satu karakter sekali, menghitung apakah sedang di dalam string
+     * dan apakah karakter sebelumnya backslash. Yang di LUAR string (antara
+     * kunci dan nilai, antar baris objek) dibiarkan — di situ baris baru
+     * memang sah.
+     *
+     * Sengaja tidak memakai regex: regex tidak bisa tahu ia sedang di dalam
+     * string atau tidak, dan yang keliru akan merusak JSON yang tadinya sah.
+     */
+    public function rapikanBarisBaru(string $teks): string
+    {
+        $keluar = '';
+        $dalamString = false;
+        $lolos = false;
+        $n = strlen($teks);
+
+        for ($i = 0; $i < $n; $i++) {
+            $c = $teks[$i];
+
+            if ($lolos) {
+                $keluar .= $c;
+                $lolos = false;
+
+                continue;
+            }
+
+            if ($c === '\\') {
+                $keluar .= $c;
+                $lolos = $dalamString;
+
+                continue;
+            }
+
+            if ($c === '"') {
+                $dalamString = ! $dalamString;
+                $keluar .= $c;
+
+                continue;
+            }
+
+            if ($dalamString && ($c === "\n" || $c === "\r" || $c === "\t")) {
+                $keluar .= match ($c) {
+                    "\n" => '\\n',
+                    "\r" => '\\r',
+                    default => '\\t',
+                };
+
+                continue;
+            }
+
+            $keluar .= $c;
+        }
+
+        return $keluar;
     }
 
     /**
@@ -646,6 +725,9 @@ class LlmService
         ];
     }
 
+    /** Batas token keluar untuk panggilan yang sedang jalan. */
+    private int $batasKeluar = 1024;
+
     private function panggilOpenAi(
         array $cfg,
         string $key,
@@ -669,7 +751,7 @@ class LlmService
             // Bentuk JSON-nya dijaga system_prompt plus SkemaSekretaris.
             'response_format' => ['type' => 'json_object'],
             'stream' => false,
-            'max_tokens' => 1024,
+            'max_tokens' => $this->batasKeluar,
         ];
 
         if ($cfg['dukung_thinking'] ?? false) {

@@ -165,7 +165,15 @@ final class SkemaPublisher
                 continue;
             }
 
-            $hashtag[] = str_starts_with($h, '#') ? $h : '#'.ltrim($h, '#');
+            // Satu pagar saja, berapa pun yang ditulis model: `##dobel`
+            // tidak dikenali Instagram sebagai tagar.
+            $h = '#'.ltrim($h, '#');
+
+            if ($h === '#') {
+                continue;
+            }
+
+            $hashtag[] = $h;
 
             if (count($hashtag) >= 30) {
                 break;

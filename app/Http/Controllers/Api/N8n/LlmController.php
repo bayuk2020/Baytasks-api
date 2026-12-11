@@ -102,7 +102,9 @@ class LlmController extends Controller
 
         $r = $this->llm->jalankan($karyawan, $isi, $skema, $data['model'] ?? null);
 
-        $hasil = $pakaiSkema ? SkemaSekretaris::periksa($r['json'], $pesan !== '' ? $pesan : $isi) : null;
+        $hasil = $pakaiSkema
+            ? SkemaSekretaris::periksa($r['json'], $pesan !== '' ? $pesan : $isi)
+            : $this->hasilTanpaSkema($r);
         $ulangKarena = null;
 
         // Satu kali ulang, bukan berkali-kali: percobaan kedua memperbaiki
@@ -181,8 +183,47 @@ class LlmController extends Controller
             'jejak' => $r['jejak'],
             'budget' => $this->budgetRingkas(),
             'hasil' => $hasil,
-            'mentah' => $hasil === null ? $r['json'] : null,
+            // `mentah` = yang TIDAK bisa diurai, sesuai namanya.
+            //
+            // Sebelumnya isinya `$r['json']` -- array yang sudah diurai. Itu
+            // salah dua kali: kalau penguraiannya berhasil, isinya duplikat
+            // `hasil`; kalau gagal, `$r['json']` null, jadi jawaban model
+            // yang sudah dibayar HILANG tanpa jejak. Terukur: dua balasan
+            // /llm untuk designer, satu dengan `mentah` array lima kunci,
+            // satu dengan `hasil` DAN `mentah` dua-duanya null.
+            'mentah' => $hasil === null ? ($r['mentah'] ?? null) : null,
         ];
+    }
+
+    /**
+     * Hasil untuk karyawan TANPA skema di `config/kantor_ai.php` (FASE 4).
+     *
+     * Sebelum ini `hasil` dibiarkan null untuk mereka, dan JSON-nya hanya
+     * pulang di `mentah`. Akibatnya nyata dan terukur: job designer #1480
+     * gagal 422 "hasil wajib ada" padahal modelnya menjawab dengan benar —
+     * `mentah` berisi array lima kunci (type, title, konsep, ukuran, html),
+     * tapi yang dibaca `/tg/keluar` hanya `hasil`.
+     *
+     * Memperbaikinya di sini, bukan di ekspresi n8n, disengaja: kebenaran
+     * jawaban tidak boleh bergantung pada satu `||` di dalam satu node yang
+     * tidak punya tes dan tidak kelihatan kalau salah. `mentah` kembali ke
+     * tugas aslinya: menyimpan jawaban yang TIDAK bisa diurai.
+     *
+     * Pemeriksaannya tetap ada, dan tetap di pintu keluar — SkemaDesainer
+     * dan SkemaPublisher di `Gerbang` — bukan di sini.
+     */
+    private function hasilTanpaSkema(array $r): ?array
+    {
+        $j = $r['json'] ?? null;
+
+        if (! is_array($j) || $j === []) {
+            return null;
+        }
+
+        // `type` wajib: tanpa itu pintu keluar tidak tahu ini desain, konten,
+        // atau obrolan, dan akan menolaknya juga -- lebih baik ditolak di
+        // sini dengan jawabannya utuh di `mentah`.
+        return isset($j['type']) && is_string($j['type']) && $j['type'] !== '' ? $j : null;
     }
 
     private function budgetRingkas(): array

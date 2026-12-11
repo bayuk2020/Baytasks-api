@@ -510,7 +510,7 @@ class Gerbang
         $chatId = (string) (($input['tg']['chat_id'] ?? '') ?: config('kantor_ai.telegram.chat_id'));
         $pesan = (string) ($input['pesan'] ?? '');
 
-        $tipe = (string) ($hasil['type'] ?? '');
+        $tipe = $this->tipeNyata((string) ($hasil['type'] ?? ''), $hasil, $karyawan, $job);
         $ambigu = ($hasil['ambigu'] ?? false) === true;
 
         if ($ambigu || $tipe === '' || $tipe === 'ambigu') {
@@ -667,6 +667,52 @@ class Gerbang
             'balasan' => $teks,
             'message_id' => $kirim['message_id'],
         ]];
+    }
+
+    /**
+     * `type` yang bisa dipercaya (FASE 4).
+     *
+     * Model kadang menulis `type` yang bukan salah satu yang kita kenal.
+     * Terukur: job publisher #1488 menjawab `"type": "json_object"` — ia
+     * menyalin nilai `response_format` yang kita kirim sendiri, padahal
+     * caption-nya lengkap dan benar. Jobnya "selesai" tanpa approval dan
+     * tanpa paket: kegagalan paling buruk, yang tidak kelihatan.
+     *
+     * Jadi kalau `type`-nya tidak dikenal, bentuk isinya yang dibaca — dan
+     * HANYA kalau karyawannya memang memegang alat untuk itu. Pemeriksaan
+     * izin di pemanggil tetap jalan sesudah ini; ini menebak NAMANYA, tidak
+     * pernah memberi hak.
+     *
+     * @param  array<string, mixed>  $hasil
+     */
+    private function tipeNyata(string $tipe, array $hasil, AiEmployee $karyawan, AiJob $job): string
+    {
+        $dikenal = ['ngobrol', 'ambigu', 'tugas', 'task', 'reminder', 'ide', 'idea', 'wa', 'serah-terima', 'desain', 'konten'];
+
+        if (in_array($tipe, $dikenal, true)) {
+            return $tipe;
+        }
+
+        $tebak = null;
+
+        if (isset($hasil['html']) && is_string($hasil['html']) && Alat::punya($karyawan, Alat::BUAT_DESAIN)) {
+            $tebak = 'desain';
+        } elseif (isset($hasil['caption']) && is_array($hasil['caption']) && Alat::punya($karyawan, Alat::SIAPKAN_KONTEN)) {
+            $tebak = 'konten';
+        }
+
+        if ($tebak === null) {
+            return $tipe;
+        }
+
+        Log::info('[KantorAi] type tidak dikenal, dibaca dari bentuk isinya.', [
+            'job' => $job->id,
+            'karyawan' => $karyawan->code,
+            'type_model' => $tipe,
+            'dibaca_sebagai' => $tebak,
+        ]);
+
+        return $tebak;
     }
 
     /**

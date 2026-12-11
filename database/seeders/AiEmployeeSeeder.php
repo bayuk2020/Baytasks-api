@@ -142,6 +142,9 @@ class AiEmployeeSeeder extends Seeder
                     // berkas HTML utuh, bukan satu baris JSON pendek.
                     'batas_total' => 120,
                     'batas_panggilan' => 90,
+                    // HTML utuh butuh ruang: pada 1024 jawabannya terpotong
+                    // di tengah CSS dan JSON-nya tidak bisa diurai.
+                    'batas_keluar' => 4096,
                     // Bukan 0: desain yang identik tiap kali bukan desain.
                     'temperature' => 0.7,
                 ],
@@ -165,6 +168,8 @@ class AiEmployeeSeeder extends Seeder
                     // Lima caption sekaligus, yang terpanjang 3.000 karakter.
                     'batas_total' => 120,
                     'batas_panggilan' => 90,
+                    // Lima caption, yang terpanjang 3.000 karakter.
+                    'batas_keluar' => 2048,
                     'temperature' => 0.6,
                 ],
                 'tools' => ['siapkan_konten'],
@@ -224,6 +229,9 @@ class AiEmployeeSeeder extends Seeder
                     'thinking' => false,
                     'batas_total' => 120,
                     'batas_panggilan' => 90,
+                    // HTML utuh butuh ruang: pada 1024 jawabannya terpotong
+                    // di tengah CSS dan JSON-nya tidak bisa diurai.
+                    'batas_keluar' => 4096,
                     'temperature' => 0.7,
                 ],
                 'alat' => [\App\Services\KantorAi\Alat::BUAT_DESAIN],
@@ -236,6 +244,8 @@ class AiEmployeeSeeder extends Seeder
                     'thinking' => false,
                     'batas_total' => 120,
                     'batas_panggilan' => 90,
+                    // Lima caption, yang terpanjang 3.000 karakter.
+                    'batas_keluar' => 2048,
                     'temperature' => 0.6,
                 ],
                 'alat' => [\App\Services\KantorAi\Alat::SIAPKAN_KONTEN],
@@ -265,8 +275,16 @@ class AiEmployeeSeeder extends Seeder
                 $ubah['system_prompt'] = $d['prompt'];
             }
 
-            if ((array) ($employee->model_settings ?? []) === []) {
-                $ubah['model_settings'] = $d['settings'];
+            // Bukan hanya kalau KOSONG: kunci yang hilang ditambahkan juga,
+            // dan nilai yang sudah ada dibiarkan. `batas_keluar` lahir
+            // sesudah dua baris ini pertama kali di-seed, dan tanpa
+            // penambahan ini jawaban Designer akan terus terpotong di 1024
+            // token.
+            $setLama = (array) ($employee->model_settings ?? []);
+            $setBaru = $setLama + $d['settings'];
+
+            if ($setBaru !== $setLama) {
+                $ubah['model_settings'] = $setBaru;
             }
 
             // Alat hanya DITAMBAH, tidak pernah dikurangi: alat yang Bayu

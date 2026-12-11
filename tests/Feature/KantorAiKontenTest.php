@@ -312,6 +312,107 @@ class KantorAiKontenTest extends TestCase
     // Model konten
     // =================================================================
 
+    // =================================================================
+    // Pintu approval
+    // =================================================================
+
+    public function test_approval_terbit_mengirim_paket_dan_menandai_terkirim(): void
+    {
+        $publisher = AiEmployee::where('code', 'publisher')->first();
+        $this->assertNotNull($publisher);
+
+        $job = \App\Models\AiJob::create([
+            'employee_id' => $publisher->id,
+            'source' => 'uji',
+            'status' => \App\Models\AiJob::STATUS_WAITING_APPROVAL,
+            'input' => ['pesan' => 'uji'],
+        ]);
+
+        $konten = AiContent::create([
+            'job_id' => $job->id,
+            'employee_id' => $publisher->id,
+            'judul' => 'Uji terbit',
+            'caption' => ['ig' => 'caption instagram uji', 'threads' => 'caption threads uji'],
+            'hashtag' => ['#uji'],
+            'status' => AiContent::STATUS_MENUNGGU,
+        ]);
+
+        $approval = \App\Models\Approval::create([
+            'job_id' => $job->id,
+            'summary' => 'Terbitkan konten: Uji terbit',
+            'payload' => ['aksi' => 'terbit', 'konten_id' => $konten->id],
+            'status' => \App\Models\Approval::STATUS_PENDING,
+            'expires_at' => now()->addHours(72),
+            'tg_chat_id' => '123',
+        ]);
+
+        // Telegram palsu: tesnya tidak boleh benar-benar mengirim pesan.
+        $terkirim = [];
+        $tg = new class($terkirim) extends \App\Services\KantorAi\TelegramKantorAi
+        {
+            public function __construct(public &$jejak) {}
+
+            public function kirimPesan(string $pesan, ?string $chatId = null, ?string $kode = null, ?array $tombol = null): array
+            {
+                $this->jejak[] = ['jenis' => 'teks', 'isi' => $pesan];
+
+                return ['ok' => true, 'message_id' => 1, 'http' => 200];
+            }
+
+            public function kirimFoto(string $path, string $keterangan = '', ?string $chatId = null, ?string $kode = null): array
+            {
+                $this->jejak[] = ['jenis' => 'foto', 'isi' => $path];
+
+                return ['ok' => true, 'message_id' => 2, 'http' => 200, 'sebagai' => 'photo'];
+            }
+        };
+
+        $this->app->instance(\App\Services\KantorAi\TelegramKantorAi::class, $tg);
+
+        $hasil = app(\App\Services\KantorAi\Keputusan::class)
+            ->putuskan($approval, \App\Models\Approval::STATUS_APPROVED, 'uji');
+
+        $this->assertTrue($hasil['menang'] ?? false, 'keputusan pertama harus menang');
+
+        $konten->refresh();
+        $this->assertSame(AiContent::STATUS_TERKIRIM, $konten->status);
+        $this->assertNotNull($konten->terkirim_at);
+
+        $teks = implode("\n", array_column(array_filter($tg->jejak, fn ($j) => $j['jenis'] === 'teks'), 'isi'));
+        $this->assertStringContainsString('caption instagram uji', $teks);
+        $this->assertStringContainsString('caption threads uji', $teks);
+        $this->assertStringContainsString('#uji', $teks);
+
+        // Keputusan KEDUA tidak boleh mengirim paket lagi (aturan keras #4).
+        $sebelum = count($tg->jejak);
+        $lagi = app(\App\Services\KantorAi\Keputusan::class)
+            ->putuskan($approval->fresh(), \App\Models\Approval::STATUS_REJECTED, 'web');
+
+        $this->assertFalse($lagi['menang'] ?? true, 'keputusan kedua harus kalah');
+        $this->assertCount($sebelum, $tg->jejak, 'paket tidak boleh dikirim dua kali');
+    }
+
+    public function test_token_karyawan_tidak_pernah_jatuh_ke_bot_produksi(): void
+    {
+        $tg = app(\App\Services\KantorAi\TelegramKantorAi::class);
+        $produksi = (string) env('TELEGRAM_BOT_TOKEN', '');
+
+        if ($produksi === '') {
+            $this->markTestSkipped('TELEGRAM_BOT_TOKEN tidak diisi di mesin ini.');
+        }
+
+        // Aturan keras #5 / D-027: bot produksi tidak disentuh. Dijaga kode,
+        // bukan dijaga harapan bahwa .env diisi dengan benar.
+        foreach (['sekretaris', 'ceo', 'designer', 'publisher'] as $kode) {
+            $t = $tg->token($kode);
+
+            $this->assertFalse(
+                $t !== '' && hash_equals($produksi, $t),
+                'karyawan "'.$kode.'" memakai token bot PRODUKSI'
+            );
+        }
+    }
+
     public function test_punya_gambar_hanya_benar_kalau_berkasnya_ada(): void
     {
         $konten = new AiContent(['gambar_path' => null]);

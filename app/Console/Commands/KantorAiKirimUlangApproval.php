@@ -2,8 +2,10 @@
 
 namespace App\Console\Commands;
 
+use App\Models\AiBrandKit;
 use App\Models\AiContent;
 use App\Models\Approval;
+use App\Services\KantorAi\PemeriksaKlaim;
 use App\Services\KantorAi\SkemaPublisher;
 use App\Services\KantorAi\TelegramKantorAi;
 use Illuminate\Console\Command;
@@ -72,6 +74,31 @@ class KantorAiKirimUlangApproval extends Command
                 (array) ($konten->hashtag ?? []),
                 $konten->jadwal_at?->format('Y-m-d H:i:s'),
             ).PHP_EOL.PHP_EOL;
+        }
+
+        // Klaim diperiksa ULANG di sini, bukan cuma waktu approval dibuat.
+        // Approval #131 lahir sebelum D-071 ada, jadi paketnya pernah sampai
+        // ke Telegram tanpa satu peringatan pun -- "latihan tiga kali
+        // seminggu" dan "warnanya belum turun", dua-duanya tidak ada di data.
+        // Pintu yang menjaga hanya pada kiriman pertama bukan pintu.
+        if ($konten) {
+            $fakta = AiBrandKit::aktif()?->faktaBersih() ?? [];
+            $baris = [];
+
+            foreach ((array) ($konten->caption ?? []) as $platform => $isi) {
+                $temuan = PemeriksaKlaim::tanpaData((string) $isi, $fakta);
+
+                if ($temuan !== []) {
+                    $baris[] = '  '.$platform.': '.implode(', ', $temuan);
+                }
+            }
+
+            if ($baris !== []) {
+                $teks .= 'KLAIM TANPA DATA — tidak ada di fakta produk brand kit:'.PHP_EOL
+                    .implode(PHP_EOL, $baris).PHP_EOL
+                    .'Periksa dulu sebelum menyetujui, atau sunting caption-nya di BayTasks.'
+                    .PHP_EOL.PHP_EOL;
+            }
         }
 
         $teks .= 'Berlaku sampai '.$approval->expires_at.'.';

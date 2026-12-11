@@ -38,6 +38,23 @@ class KantorAiKlaimTest extends TestCase
         $this->assertStringContainsString('tiga kali', $gabung);
     }
 
+    /**
+     * Tiga klaim dari caption NYATA konten #2, yang semuanya lolos ke
+     * Telegram 2026-12-11 tanpa satu peringatan pun. Dua di antaranya
+     * ("belum turun", "adem") juga lolos dari pola versi pertama.
+     */
+    public function test_tiga_klaim_dari_konten_nyata_tertangkap(): void
+    {
+        $caption = 'Bahan adem, penting banget buat latihan tiga kali seminggu. '
+            .'Soal warna, yang ini warnanya belum turun, masih sama seperti awal.';
+
+        $gabung = implode(' ', PemeriksaKlaim::tanpaData($caption, self::FAKTA));
+
+        foreach (['adem', 'tiga kali', 'belum turun'] as $klaim) {
+            $this->assertStringContainsString($klaim, $gabung);
+        }
+    }
+
     public function test_klaim_yang_memang_ada_di_fakta_tidak_ditandai(): void
     {
         $fakta = array_merge(self::FAKTA, [

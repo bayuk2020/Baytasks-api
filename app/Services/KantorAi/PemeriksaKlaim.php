@@ -32,6 +32,15 @@ final class PemeriksaKlaim
         // Daya tahan: "tidak luntur", "anti air", "tahan panas".
         '/\b(?:tidak|anti|bebas|tahan)[\s-]+(?:luntur|pudar|kusut|sobek|robek|melar|air|panas|bau|jamur|keriput|susut)\b/u',
 
+        // Bentuk halus dari hal yang sama. Ditambahkan 2026-12-11 setelah
+        // keluaran NYATA (konten #2) lolos dari pola di atas dengan
+        // "warnanya belum turun".
+        '/\b(?:belum|nggak|enggak|gak)\s+(?:turun|pudar|luntur|melar|kusut|susut|bau|rusak)\b/u',
+
+        // Sifat bahan. Juga dari konten #2: "bahan adem" ditulis model tanpa
+        // satu baris data pun yang menyebutnya.
+        '/\b(?:adem|sejuk|tidak gerah|menyerap keringat|cepat kering|anti ?bakteri|lembut di kulit)\b/u',
+
         // Angka + satuan waktu: "tiga kali seminggu", "3x sehari", "5 tahun".
         '/\b(?:\d+|satu|dua|tiga|empat|lima|enam|tujuh|delapan|sembilan|sepuluh|belasan|puluhan|ratusan|ribuan)\s*(?:x|kali|jam|hari|minggu|bulan|tahun)\b/u',
 

@@ -18,7 +18,7 @@ use App\Models\AiBrandKit;
  */
 final class SkemaDesainer
 {
-    public const VERSI_PROMPT = 2;
+    public const VERSI_PROMPT = 3;
 
     /** Ukuran yang boleh diminta model, dan piksel masing-masing. */
     public const UKURAN = [
@@ -54,8 +54,18 @@ final class SkemaDesainer
             - Teks harus MUAT. Lebih baik kalimat pendek daripada kalimat
               yang terpotong. Jangan pernah memakai tinggi tetap untuk blok
               teks.
-            - Jangan menulis nomor HP, harga yang kamu karang sendiri, atau
-              klaim yang tidak ada di bahan.
+            - Jangan menulis nomor HP atau harga yang kamu karang sendiri.
+            - KLAIM PRODUK: satu-satunya klaim yang boleh muncul di kartu
+              adalah yang TERTULIS di bagian "FAKTA PRODUK" yang kamu terima
+              di bawah. Bukan yang mirip, bukan yang masuk akal, bukan yang
+              biasa dipakai orang berjualan. "Dipakai tiga kali seminggu",
+              "warna tidak luntur", "bahan premium", "garansi", "sudah
+              dipercaya ribuan orang", persentase, angka penjualan: semuanya
+              dilarang kalau tidak ada di daftar itu. Kalau daftarnya kosong,
+              kartunya ditulis TANPA klaim sama sekali -- nama produk,
+              ajakan, dan desainnya saja. Kartu tanpa klaim tetap berguna;
+              kartu dengan klaim karangan bisa membuat Bayu berurusan dengan
+              pembeli yang merasa dibohongi.
             - Tulis CSS-nya RAPAT: satu baris per aturan, tanpa indentasi,
               tanpa baris kosong, tanpa komentar. Jatahmu terbatas, dan
               jawaban yang terpotong di tengah tidak bisa dipakai sama
@@ -107,9 +117,16 @@ final class SkemaDesainer
      * menghasilkan gambar yang salah — bukan selera. Selera dinilai Bayu
      * waktu melihat gambarnya.
      *
-     * @return array{ok: bool, type: string, title: string, konsep: string, html: string, lebar: int, tinggi: int, alasan: string, peringatan: array<int, string>}
+     * Kecuali satu hal: klaim produk. Itu bukan selera, dan Bayu TIDAK bisa
+     * menilainya dari gambar -- "warna tidak luntur" terlihat sama
+     * meyakinkannya entah faktanya ada atau tidak. Jadi kodenya yang
+     * membandingkan teks kartu dengan "fakta produk" brand kit, dan
+     * hasilnya ikut sebagai peringatan.
+     *
+     * @param  array<int, string>|null  $fakta  null = baca dari brand kit aktif
+     * @return array{ok: bool, type: string, title: string, konsep: string, html: string, lebar: int, tinggi: int, alasan: string, peringatan: array<int, string>, klaim: array<int, string>}
      */
-    public static function periksa(?array $p): array
+    public static function periksa(?array $p, ?array $fakta = null): array
     {
         $kosong = [
             'ok' => false,
@@ -121,6 +138,7 @@ final class SkemaDesainer
             'tinggi' => 0,
             'alasan' => '',
             'peringatan' => [],
+            'klaim' => [],
         ];
 
         if (! is_array($p)) {
@@ -163,6 +181,13 @@ final class SkemaDesainer
             }
         }
 
+        $fakta ??= AiBrandKit::aktif()?->faktaBersih() ?? [];
+        $klaim = PemeriksaKlaim::tanpaData(PemeriksaKlaim::teksHtml($html), $fakta);
+
+        if ($klaim !== []) {
+            $peringatan[] = 'klaim tanpa data di kartu: '.implode(', ', $klaim);
+        }
+
         $judul = trim((string) ($p['title'] ?? ''));
 
         return [
@@ -175,6 +200,7 @@ final class SkemaDesainer
             'tinggi' => $tinggi,
             'alasan' => '',
             'peringatan' => $peringatan,
+            'klaim' => $klaim,
         ];
     }
 }

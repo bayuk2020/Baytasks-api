@@ -262,6 +262,27 @@ return [
             'token' => env('TG_BOT_SEKRETARIS_TOKEN') ?: env('KANTOR_AI_TELEGRAM_TOKEN'),
             'secret' => env('TG_BOT_SEKRETARIS_SECRET') ?: env('TELEGRAM_WEBHOOK_SECRET'),
         ],
+
+        // CEO, Designer, dan Publisher TIDAK punya cadangan. Sekretaris
+        // punya karena barisnya lahir sebelum bot per karyawan ada; ketiga
+        // ini lahir sesudahnya, jadi tidak ada warisan yang perlu dijaga.
+        // Satu token bersama berarti tombol approval Publisher mengirim
+        // callback ke webhook bot Sekretaris, dan verifikasi secret-nya
+        // lolos untuk karyawan yang salah.
+        'ceo' => [
+            'token' => env('TG_BOT_CEO_TOKEN'),
+            'secret' => env('TG_BOT_CEO_SECRET'),
+        ],
+
+        'designer' => [
+            'token' => env('TG_BOT_DESIGNER_TOKEN'),
+            'secret' => env('TG_BOT_DESIGNER_SECRET'),
+        ],
+
+        'publisher' => [
+            'token' => env('TG_BOT_PUBLISHER_TOKEN'),
+            'secret' => env('TG_BOT_PUBLISHER_SECRET'),
+        ],
     ],
 
     /*

@@ -901,6 +901,22 @@ class Gerbang
             $ringkas .= "\nTidak diisi: ".implode(', ', $k['kosong']);
         }
 
+        // Peringatan klaim ditaruh DI SINI, di pesan yang sama dengan
+        // tombolnya, bukan cuma di log: approval yang disetujui tanpa Bayu
+        // pernah melihat peringatannya sama saja dengan tidak ada
+        // peringatan.
+        if ($k['klaim'] !== []) {
+            $baris = [];
+
+            foreach ($k['klaim'] as $kode => $temuan) {
+                $baris[] = '  '.$kode.': '.implode(', ', $temuan);
+            }
+
+            $ringkas .= "\n\nKLAIM TANPA DATA — tidak ada di fakta produk brand kit:\n"
+                .implode("\n", $baris)
+                ."\nPeriksa dulu sebelum menyetujui, atau sunting caption-nya di BayTasks.";
+        }
+
         $ringkas .= "\n\nBerlaku ".Approval::JAM_KEDALUWARSA
             .' jam. Bisa juga diputuskan dari halaman Kantor AI di BayTasks.';
 
@@ -920,6 +936,7 @@ class Gerbang
             'approval_id' => $approval->id,
             'dipotong' => $k['dipotong'],
             'kosong' => $k['kosong'],
+            'klaim' => $k['klaim'],
         ]);
 
         return ['http' => 200, 'body' => [

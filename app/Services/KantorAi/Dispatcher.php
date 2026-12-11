@@ -2,7 +2,6 @@
 
 namespace App\Services\KantorAi;
 
-use App\Models\AiContent;
 use App\Models\AiEmployee;
 use App\Models\AiJob;
 use App\Models\AiMessage;
@@ -154,7 +153,7 @@ class Dispatcher
     /**
      * Klaim satu job dan serahkan ke n8n.
      *
-     * @return string 'jalan' | 'gagal' | 'lewat'
+     * @return string 'jalan' | 'gagal' | 'lewat' | 'tanya'
      */
     public function jalankan(int $jobId): string
     {
@@ -162,6 +161,13 @@ class Dispatcher
 
         if (! $job || $job->status !== AiJob::STATUS_QUEUED) {
             return 'lewat';
+        }
+
+        // Produk dulu, baru uang. Job Designer/Publisher tanpa produk yang
+        // jelas ditahan di sini — sebelum diklaim, sebelum n8n, sebelum satu
+        // token pun dibayar (D-072).
+        if ($this->produkBelumJelas($job)) {
+            return 'tanya';
         }
 
         if ((int) ($job->dispatch_count ?? 0) >= self::MAKS_PERCOBAAN) {
@@ -333,53 +339,67 @@ class Dispatcher
      *
      * Sampai FASE 3 semua karyawan memakai bentuk Sekretaris, dan itu benar
      * selama semuanya mengubah pesan jadi tugas. Designer dan Publisher
-     * bukan itu: Designer butuh brand kit, Publisher butuh tahu desain mana
-     * yang sedang ia tulis caption-nya.
+     * bukan itu: Designer butuh brand dan produk, Publisher butuh tahu
+     * desain mana yang sedang ia tulis caption-nya.
+     *
+     * PUBLIC, dan dipakai DUA pemanggil. Sebelum D-072 hanya jalur serah
+     * terima (job dari CEO) yang lewat sini; jalur pesan Telegram langsung
+     * memakai bentuk Sekretaris untuk SEMUA karyawan. Akibatnya terukur:
+     * Designer dan Publisher yang Bayu ajak bicara lewat Telegram tidak
+     * pernah menerima brand kit, tidak pernah menerima fakta, dan Publisher
+     * tidak pernah tahu ada gambar — persis kerusakan konten #9 dan #11.
+     * Satu tempat, dua pemanggil (`Gerbang::rutePesan` dan `konteks()`).
      *
      * Bagian STATIS-nya tetap dari `ai_employees.system_prompt` masing-masing,
      * jadi tidak ada prompt yang di-hardcode di sini.
      */
-    private function isiPengguna(AiEmployee $karyawan, AiJob $job, string $pesan, string $ingatan): string
+    public function isiPengguna(AiEmployee $karyawan, AiJob $job, string $pesan, string $ingatan): string
     {
-        return match ($karyawan->code) {
-            'designer' => SkemaDesainer::isiPengguna($pesan, null, $ingatan),
-            'publisher' => SkemaPublisher::isiPengguna(
-                $pesan.$this->blokDesain($job),
-                null,
-                $ingatan,
-            ),
-            default => SkemaSekretaris::isiPengguna($pesan, null, $ingatan),
-        };
+        if (! in_array($karyawan->code, ['designer', 'publisher'], true)) {
+            return SkemaSekretaris::isiPengguna($pesan, null, $ingatan);
+        }
+
+        $produk = Katalog::untukJob($job)['produk'];
+
+        if ($karyawan->code === 'designer') {
+            return SkemaDesainer::isiPengguna($pesan, null, $ingatan, $produk);
+        }
+
+        return SkemaPublisher::isiPengguna(
+            $pesan.Katalog::blokDesain(Katalog::desainUntuk($job, $produk)),
+            null,
+            $ingatan,
+            $produk,
+        );
     }
 
     /**
-     * Desain yang sedang menunggu caption, kalau ada.
+     * Tahan job Designer/Publisher yang produknya belum jelas (D-072).
      *
-     * Tanpa ini Publisher menulis caption untuk sesuatu yang tidak pernah ia
-     * lihat: langkah dari CEO berbunyi "tulis caption berdasarkan visual dari
-     * designer", dan visualnya ada di baris `ai_contents`, bukan di teks
-     * langkahnya.
+     * Dipanggil SEBELUM job diklaim, jadi job yang ditahan tidak menghabiskan
+     * `dispatch_count` dan tetap bisa dilanjutkan lewat tombol. Bayu yang
+     * menjawab; tidak ada model yang dipanggil hanya untuk bertanya.
      */
-    private function blokDesain(AiJob $job): string
+    private function produkBelumJelas(AiJob $job): bool
     {
-        $goalId = (int) (($job->input['goal_id'] ?? 0));
+        $karyawan = $job->employee;
 
-        if ($goalId <= 0) {
-            return '';
+        if (! $karyawan || ! TanyaProduk::perluProduk($karyawan)) {
+            return false;
         }
 
-        $konten = AiContent::where('goal_id', $goalId)
-            ->where('status', AiContent::STATUS_DRAF)
-            ->orderByDesc('id')
-            ->first();
+        $cari = Katalog::untukJob($job);
 
-        if (! $konten) {
-            return '';
+        if ($cari['produk'] !== null) {
+            return false;
         }
 
-        return "\n\nDesain yang perlu caption:\n"
-            .'- judul: '.$konten->judul
-            .($konten->konsep ? "\n".'- konsep: '.$konten->konsep : '');
+        $chat = (string) ((($job->input['tg']['chat_id'] ?? '') ?: '')
+            ?: config('kantor_ai.telegram.chat_id', ''));
+
+        app(TanyaProduk::class)->kirim($karyawan, $job, $chat, $cari['pilihan']);
+
+        return true;
     }
 
     /**

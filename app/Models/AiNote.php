@@ -40,6 +40,28 @@ class AiNote extends Model
     public const BOBOT_KARYAWAN = 1;
     public const BOBOT_MAKS = 5;
 
+    /**
+     * Bobot "selalu ikut dibaca" (D-072).
+     *
+     * Catatan berbobot ini TIDAK bersaing lewat peringkat relevansi: ia masuk
+     * ke prompt entah Bayu menyebut katanya atau tidak. Dipakai alasan
+     * penolakan — kalimat "warnanya terlalu gelap" tidak punya satu kata pun
+     * yang sama dengan "buat kartu promo jersey", jadi peringkat
+     * tumpang-tindih kata justru akan membuangnya tepat pada pekerjaan yang
+     * paling perlu membacanya.
+     */
+    public const BOBOT_WAJIB = self::BOBOT_MAKS;
+
+    /**
+     * Berapa catatan wajib yang dibawa, paling banyak.
+     *
+     * Ada batasnya karena setiap catatan wajib adalah token yang dibayar di
+     * SETIAP panggilan karyawan itu, selamanya. Yang lebih tua dari lima
+     * terakhir diturunkan ke bobot Bayu biasa — tidak dihapus, hanya tidak
+     * lagi otomatis ikut.
+     */
+    public const BATAS_WAJIB = 5;
+
     /** Berapa catatan paling relevan yang ikut ke prompt (perintah induk). */
     public const BATAS_DIPAKAI = 20;
 

@@ -316,6 +316,71 @@ return [
     */
     'n8n' => [
         'webhook_job' => env('KANTOR_AI_N8N_WEBHOOK_JOB', 'http://127.0.0.1:5678/webhook/kantor-ai/job'),
+
+        /*
+        |------------------------------------------------------------------
+        | Penjaga workflow (D-072)
+        |------------------------------------------------------------------
+        |
+        | Workflow yang WAJIB aktif, dan cara memeriksanya. Ada karena
+        | kegagalan yang sudah terjadi DUA KALI: `n8n import:workflow`
+        | menonaktifkan (D-067), dan gerbang yang nonaktif membuat Telegram
+        | menerima 404 — semua pesan masuk hilang tanpa satu pun tanda di
+        | BayTasks. Sekali 40 menit, sekali lebih lama.
+        |
+        | `cara`:
+        |   - `post`  : benar-benar memanggil webhooknya dan menuntut 200.
+        |               Hanya untuk gerbang: POST dengan secret kosong
+        |               ditolak Laravel di langkah pertama, jadi tidak ada
+        |               job, tidak ada token, tidak ada pesan.
+        |   - `daftar`: GET, lalu BACA pesan 404-nya. n8n membedakan dua hal
+        |               dengan kalimat yang berbeda:
+        |                 aktif   -> "not registered for GET requests"
+        |                 mati    -> "The requested webhook ... is not registered"
+        |               Dipakai untuk workflow job: POST ke situ akan
+        |               MENJALANKAN sesuatu, dan penjaga tidak boleh
+        |               membelanjakan uang untuk memeriksa dirinya sendiri.
+        |
+        | `cli` dipakai mengaktifkan ulang. Perintah n8n memakai nama shim
+        | `n8n` yang sempat rusak di mesin ini, jadi yang dipakai jalur
+        | node + bin langsung.
+        */
+        'jaga' => [
+            'aktif' => (bool) env('KANTOR_AI_JAGA_N8N', true),
+            'cli' => env('KANTOR_AI_N8N_CLI', 'C:/Users/bayuk/AppData/Roaming/npm/node_modules/n8n/bin/n8n'),
+            'node' => env('KANTOR_AI_NODE', 'node'),
+
+            /*
+            | API n8n, untuk memeriksa FLAG `active` yang tersimpan — bukan
+            | hanya webhooknya.
+            |
+            | Perlu karena terukur 2026-12-11: `update:workflow --active=false`
+            | membuat flag tersimpannya mati, TAPI n8n yang sedang berjalan
+            | masih melayani webhooknya. Jadi workflow bisa "mati di catatan,
+            | hidup di jaringan" — dan baru benar-benar hilang pada restart
+            | berikutnya. Probe webhook saja menemukannya terlambat (sesudah
+            | restart, dalam 5 menit); API ini menemukannya sekarang.
+            |
+            | Kosong = pemeriksaan ini dilewati, dan penjaga tetap berguna.
+            | Kuncinya dibuat di UI n8n (Settings > n8n API), jadi C1.
+            */
+            'api_base' => env('KANTOR_AI_N8N_API_BASE', 'http://127.0.0.1:5678/api/v1'),
+            'api_key' => env('KANTOR_AI_N8N_API_KEY'),
+            'workflow' => [
+                [
+                    'id' => env('KANTOR_AI_WF_GERBANG', 'F618leSW7aPdmcRF'),
+                    'nama' => 'kantor-ai-gateway',
+                    'url' => env('KANTOR_AI_WF_GERBANG_URL', 'http://127.0.0.1:5678/webhook/tg'),
+                    'cara' => 'post',
+                ],
+                [
+                    'id' => env('KANTOR_AI_WF_JOB', 'ovnSXvZZXZvHPhfU'),
+                    'nama' => 'kantor-ai-job',
+                    'url' => env('KANTOR_AI_N8N_WEBHOOK_JOB', 'http://127.0.0.1:5678/webhook/kantor-ai/job'),
+                    'cara' => 'daftar',
+                ],
+            ],
+        ],
     ],
 
     /*

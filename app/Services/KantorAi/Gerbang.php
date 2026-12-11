@@ -6,6 +6,8 @@ use App\Models\AiContent;
 use App\Models\AiEmployee;
 use App\Models\AiJob;
 use App\Models\AiMessage;
+use App\Models\AiNote;
+use App\Models\AiProduct;
 use App\Models\Approval;
 use App\Support\WaktuKantorAi;
 use Illuminate\Database\QueryException;
@@ -145,6 +147,13 @@ class Gerbang
             ]];
         }
 
+        // Balasan atas "kenapa ditolak?" didahulukan: teksnya adalah alasan
+        // Bayu, bukan pekerjaan baru. Tanpa cabang ini, "warnanya terlalu
+        // gelap" akan diproses sebagai permintaan membuat desain.
+        if ($p['rute'] === 'biasa' && ($approval = $this->approvalMintaAlasan($p['balas_ke'])) !== null) {
+            return $this->ruteAlasan($karyawan, $job, $p, $approval);
+        }
+
         return match ($p['rute']) {
             'pribadi' => $this->rutePribadi($karyawan, $job, $p),
             'callback' => $this->ruteCallback($karyawan, $job, $p),
@@ -168,6 +177,9 @@ class Gerbang
             'lolos' => false, 'alasan' => '', 'rute' => '', 'update_id' => null,
             'chat_id' => null, 'message_id' => null, 'message_id_pertanyaan' => null,
             'teks' => '', 'teks_pribadi' => '', 'callback_data' => '', 'query_id' => '',
+            // Nomor pesan yang DIBALAS, kalau pesan ini sebuah balasan. Dipakai
+            // mengenali alasan penolakan tanpa menyimpan state (D-072).
+            'balas_ke' => null,
         ];
 
         // array_replace, bukan `+`: operator `+` mempertahankan nilai operand
@@ -208,6 +220,7 @@ class Gerbang
             $d['chat_id'] = $msg['chat']['id'] ?? null;
             $d['message_id'] = $msg['message_id'] ?? null;
             $d['teks'] = trim((string) ($msg['text'] ?? ''));
+            $d['balas_ke'] = $msg['reply_to_message']['message_id'] ?? null;
 
             if ($d['teks'] === '') {
                 return $tolak('bukan pesan teks');
@@ -329,6 +342,10 @@ class Gerbang
             return $this->callbackApproval($karyawan, $job, $p, $bagian);
         }
 
+        if ($keluarga === 'p') {
+            return $this->callbackProduk($karyawan, $job, $p, $bagian);
+        }
+
         if ($keluarga !== 'k') {
             $this->tutupJob($job, AiJob::STATUS_FAILED, [], 'callback_data tidak dikenali');
             $this->tg->jawabCallback($p['query_id'], 'Tombol tidak dikenali.', $karyawan->code);
@@ -412,13 +429,76 @@ class Gerbang
     }
 
     /**
+     * `p|<job>|<produk>` — jawaban Bayu atas "produk mana?" (D-072).
+     *
+     * Produknya ditulis ke `input.product_id` job yang DITAHAN, lalu job itu
+     * dikembalikan ke antrian dan dijalankan sekarang. Pekerjaannya tidak
+     * dimulai dari nol: pesannya, ingatannya, dan tujuannya sudah ada di
+     * baris job yang sama.
+     */
+    private function callbackProduk(AiEmployee $karyawan, AiJob $job, array $p, array $bagian): array
+    {
+        $jobAsal = (int) ($bagian[1] ?? 0);
+        $produkId = (int) ($bagian[2] ?? 0);
+
+        $target = AiJob::find($jobAsal);
+
+        if (! $target || $target->status !== AiJob::STATUS_WAITING_INPUT) {
+            $this->tutupJob($job, AiJob::STATUS_DONE, ['produk' => ['job' => $jobAsal, 'hasil' => 'lewat']]);
+            $this->tg->jawabCallback($p['query_id'], 'Pekerjaan itu sudah tidak menunggu.', $karyawan->code);
+            $this->hapusTombol($p, $karyawan->code, 'Pekerjaan #'.$jobAsal.' sudah tidak menunggu jawaban.');
+
+            return ['http' => 200, 'body' => ['success' => false, 'rute' => 'produk', 'alasan' => 'tidak menunggu']];
+        }
+
+        if ($produkId === 0) {
+            $this->tandaiJob($target, AiJob::STATUS_CANCELLED, ['produk' => 'dibatalkan']);
+            $this->tutupJob($job, AiJob::STATUS_DONE, ['produk' => ['job' => $jobAsal, 'hasil' => 'batal']]);
+            $this->tg->jawabCallback($p['query_id'], 'Dibatalkan.', $karyawan->code);
+            $this->hapusTombol($p, $karyawan->code, 'Oke, pekerjaan #'.$jobAsal.' dibatalkan.');
+
+            return ['http' => 200, 'body' => ['success' => true, 'rute' => 'produk', 'tipe' => 'batal']];
+        }
+
+        $produk = AiProduct::find($produkId);
+
+        if (! $produk) {
+            $this->tutupJob($job, AiJob::STATUS_FAILED, [], 'produk tidak ada');
+            $this->tg->jawabCallback($p['query_id'], 'Produk itu sudah tidak ada.', $karyawan->code);
+
+            return ['http' => 200, 'body' => ['success' => false, 'rute' => 'produk', 'alasan' => 'produk tidak ada']];
+        }
+
+        $input = (array) ($target->input ?? []);
+        $input['product_id'] = $produk->id;
+
+        $target->update(['input' => $input, 'status' => AiJob::STATUS_QUEUED]);
+
+        $this->tg->jawabCallback($p['query_id'], $produk->nama, $karyawan->code);
+        $this->hapusTombol($p, $karyawan->code, 'Produk: '.$produk->nama.'. Dikerjakan sekarang.');
+        $this->tutupJob($job, AiJob::STATUS_DONE, [
+            'produk' => ['job' => $jobAsal, 'product_id' => $produk->id],
+        ]);
+
+        $hasil = app(Dispatcher::class)->jalankan($target->id);
+
+        return ['http' => 200, 'body' => [
+            'success' => $hasil === 'jalan',
+            'rute' => 'produk',
+            'job_id' => $target->id,
+            'product_id' => $produk->id,
+            'dispatch' => $hasil,
+        ]];
+    }
+
+    /**
      * Pintu Telegram untuk approval. Pintu kedua (UI BayTasks) memanggil
      * `Approval::putuskan` lewat endpoint lain — keduanya bertemu di UPDATE
      * bersyarat yang sama, jadi yang pertama tiba menang (aturan keras #4).
      */
     private function callbackApproval(AiEmployee $karyawan, AiJob $job, array $p, array $bagian): array
     {
-        $ya = ($bagian[1] ?? '') === 'ya';
+        $mode = (string) ($bagian[1] ?? '');
         $approvalId = (int) ($bagian[2] ?? 0);
 
         $approval = Approval::find($approvalId);
@@ -432,19 +512,138 @@ class Gerbang
 
         $hasil = app(Keputusan::class)->putuskan(
             $approval,
-            $ya ? Approval::STATUS_APPROVED : Approval::STATUS_REJECTED,
+            $mode === 'ya' ? Approval::STATUS_APPROVED : Approval::STATUS_REJECTED,
             'telegram',
         );
 
         $this->tg->jawabCallback($p['query_id'], $hasil['singkat'], $karyawan->code);
         $this->tutupJob($job, AiJob::STATUS_DONE, ['approval' => ['id' => $approvalId, 'hasil' => $hasil['singkat']]]);
 
+        // "Tolak + alasan": penolakannya terjadi LEBIH DULU, lalu alasannya
+        // diminta. Urutan itu disengaja — kalau alasannya diminta dulu,
+        // approval tetap `pending` sampai Bayu mengetik, dan selama itu pintu
+        // kedua (UI BayTasks) masih bisa menyetujuinya. Alasan yang tidak
+        // ditulis hanya kehilangan catatan; penolakan yang menggantung bisa
+        // berbalik jadi persetujuan.
+        if ($mode === 'alasan' && $hasil['menang']) {
+            $this->mintaAlasan($karyawan, $approval, (string) $p['chat_id']);
+        }
+
         return ['http' => 200, 'body' => [
             'success' => $hasil['menang'],
             'rute' => 'approval',
             'approval_id' => $approvalId,
+            'minta_alasan' => $mode === 'alasan' && $hasil['menang'],
             'balasan' => $hasil['pesan'],
         ]];
+    }
+
+    /**
+     * Buka kotak balasan untuk alasan penolakan, dan catat nomor pesannya.
+     *
+     * Nomor pesan disimpan di `approvals.payload`, bukan di tabel baru dan
+     * bukan di memori proses: jawaban Bayu bisa datang semenit kemudian atau
+     * besok pagi, dan n8n maupun PHP-FPM di antaranya boleh mati.
+     */
+    private function mintaAlasan(AiEmployee $karyawan, Approval $approval, string $chatId): void
+    {
+        $teks = 'Ditolak. Kenapa? Balas pesan ini dengan satu-dua kalimat.'
+            ."\n".$approval->summary
+            ."\n\nAlasannya saya simpan sebagai catatan tetap "
+            .$karyawan->name.", dan ikut dibaca di setiap pekerjaan\nberikutnya. "
+            .'Kalau tidak dibalas, tidak ada catatan yang disimpan.';
+
+        $kirim = $this->tg->kirimPesan($teks, $chatId, $karyawan->code, null, true);
+
+        if ($kirim['message_id'] === null) {
+            return;
+        }
+
+        $payload = (array) ($approval->payload ?? []);
+        $payload['minta_alasan'] = $kirim['message_id'];
+
+        $approval->update(['payload' => $payload]);
+    }
+
+    /**
+     * Teks yang masuk sebagai BALASAN atas permintaan alasan (D-072).
+     *
+     * Dikenali dari `reply_to_message.message_id`, jadi tidak ada state
+     * "karyawan sedang menunggu jawaban" yang bisa salah: pesan biasa yang
+     * dikirim di antaranya tetap diproses biasa, dan alasan yang dibalas
+     * besok tetap sampai ke approval yang benar.
+     *
+     * Tidak ada LLM yang dipanggil. Alasan Bayu disimpan APA ADANYA; yang
+     * dicatat harus kalimatnya sendiri, bukan ringkasan model atasnya.
+     */
+    private function ruteAlasan(AiEmployee $karyawan, AiJob $job, array $p, Approval $approval): array
+    {
+        $alasan = trim((string) $p['teks']);
+
+        $payload = (array) ($approval->payload ?? []);
+        $payload['alasan'] = mb_substr($alasan, 0, 1000);
+        unset($payload['minta_alasan']);
+
+        $approval->update(['payload' => $payload]);
+
+        $konten = AiContent::find((int) ($payload['konten_id'] ?? 0));
+
+        if ($konten) {
+            $konten->update(['alasan' => mb_substr('Ditolak Bayu: '.$alasan, 0, 1000)]);
+        }
+
+        // Judul catatan memuat nomor approval, jadi `updateOrCreate` pada
+        // (employee_id, judul) tidak pernah menimpa alasan penolakan yang
+        // lain -- tiap penolakan catatannya sendiri.
+        $tulis = $this->ingatan->tulisCatatan(
+            $karyawan,
+            'Alasan Bayu menolak konten #'.($konten->id ?? $approval->id),
+            $alasan.($konten ? ' (konten: '.$konten->judul.')' : ''),
+            AiNote::SUMBER_BAYU,
+            AiNote::BOBOT_WAJIB,
+        );
+
+        $balas = $tulis['ok']
+            ? "Dicatat. Alasan ini ikut dibaca di setiap pekerjaan berikutnya:\n"
+                .'"'.mb_substr($alasan, 0, 300).'"'
+            : 'Tidak bisa saya catat: '.$tulis['alasan'].'. Penolakannya tetap berlaku.';
+
+        $this->tutupJob($job, AiJob::STATUS_DONE, [
+            'rute' => 'alasan',
+            'approval_id' => $approval->id,
+            'catatan_id' => $tulis['note']?->id,
+        ]);
+
+        $this->balasDanCatat($karyawan, $job, (string) $p['chat_id'], $balas);
+
+        return ['http' => 200, 'body' => [
+            'success' => $tulis['ok'],
+            'rute' => 'alasan',
+            'approval_id' => $approval->id,
+            'catatan_id' => $tulis['note']?->id,
+            'balasan' => $balas,
+        ]];
+    }
+
+    /**
+     * Approval yang sedang menunggu alasan untuk satu pesan yang dibalas.
+     *
+     * Dibatasi 24 jam: kotak balasan Telegram tidak pernah kedaluwarsa
+     * sendiri, dan membalas pesan setahun lalu tidak boleh menulis catatan
+     * baru atas penolakan yang sudah dilupakan semua orang.
+     */
+    private function approvalMintaAlasan(mixed $balasKe): ?Approval
+    {
+        $id = (int) $balasKe;
+
+        if ($id <= 0) {
+            return null;
+        }
+
+        return Approval::where('payload->minta_alasan', $id)
+            ->where('updated_at', '>=', now()->subHours(24))
+            ->orderByDesc('id')
+            ->first();
     }
 
     /**
@@ -471,6 +670,25 @@ class Gerbang
             $job->id,
         );
 
+        // Produk dulu, baru uang (D-072). `rute` yang bukan 'pesan' membuat
+        // node IF "Perlu LLM?" di gerbang n8n memilih cabang kosong, jadi
+        // tidak ada panggilan model — tanpa satu pun perubahan di workflow.
+        if (TanyaProduk::perluProduk($karyawan)) {
+            $cari = Katalog::untukJob($job);
+
+            if ($cari['produk'] === null) {
+                app(TanyaProduk::class)->kirim($karyawan, $job, $chatKey, $cari['pilihan']);
+
+                return ['http' => 200, 'body' => [
+                    'success' => true,
+                    'rute' => 'tanya-produk',
+                    'kode' => $karyawan->code,
+                    'job_id' => $job->id,
+                    'chat_id' => $chatKey,
+                ]];
+            }
+        }
+
         return ['http' => 200, 'body' => [
             'success' => true,
             'rute' => 'pesan',
@@ -478,7 +696,14 @@ class Gerbang
             'job_id' => $job->id,
             'chat_id' => $chatKey,
             'pesan' => $p['teks'],
-            'isi_pengguna' => SkemaSekretaris::isiPengguna($p['teks'], null, $blok['teks']),
+            // Bentuk dinamis per karyawan, satu tempat dengan jalur serah
+            // terima. Sebelum D-072 baris ini memakai bentuk Sekretaris untuk
+            // SEMUA karyawan, jadi Designer dan Publisher yang diajak bicara
+            // lewat Telegram tidak pernah menerima brand, produk, fakta,
+            // maupun gambar yang perlu mereka pasangi caption.
+            'isi_pengguna' => app(Dispatcher::class)->isiPengguna(
+                $karyawan, $job, $p['teks'], $blok['teks']
+            ),
             'ingatan' => [
                 'catatan' => $blok['jumlah_catatan'],
                 'riwayat' => $blok['jumlah_riwayat'],
@@ -726,7 +951,8 @@ class Gerbang
      */
     private function keluarDesain(AiEmployee $karyawan, AiJob $job, string $chatId, array $hasil): array
     {
-        $d = SkemaDesainer::periksa($hasil);
+        $produk = Katalog::untukJob($job)['produk'];
+        $d = SkemaDesainer::periksa($hasil, Katalog::fakta($produk));
 
         if (! $d['ok']) {
             $this->tutupJob($job, AiJob::STATUS_FAILED, ['desain' => ['alasan' => $d['alasan']]], $d['alasan']);
@@ -742,6 +968,10 @@ class Gerbang
             'step_id' => ($input['step_id'] ?? null) ?: null,
             'job_id' => $job->id,
             'employee_id' => $karyawan->id,
+            // Produk menempel ke barisnya, bukan hanya ke promptnya: Publisher
+            // nanti perlu tahu kartu ini mempromosikan apa, dan itu tidak
+            // boleh disimpulkan ulang dari judulnya (D-072).
+            'product_id' => $produk?->id,
             'judul' => $d['title'],
             'konsep' => $d['konsep'],
             'html' => $d['html'],
@@ -787,7 +1017,9 @@ class Gerbang
             'render_ms' => $render['ms'],
         ]);
 
-        $keterangan = 'Desain: '.$d['title'].($d['konsep'] !== '' ? "\n".$d['konsep'] : '');
+        $keterangan = 'Desain: '.$d['title']
+            ."\nProduk: ".($produk?->nama ?? 'belum ditentukan')
+            .($d['konsep'] !== '' ? "\n".$d['konsep'] : '');
 
         if ($d['peringatan'] !== []) {
             $keterangan .= "\n\nCatatan: ".implode('; ', $d['peringatan']);
@@ -831,7 +1063,8 @@ class Gerbang
      */
     private function keluarKonten(AiEmployee $karyawan, AiJob $job, string $chatId, array $hasil): array
     {
-        $k = SkemaPublisher::periksa($hasil);
+        $produk = Katalog::untukJob($job)['produk'];
+        $k = SkemaPublisher::periksa($hasil, Katalog::fakta($produk));
 
         if (! $k['ok']) {
             $this->tutupJob($job, AiJob::STATUS_FAILED, ['konten' => ['alasan' => $k['alasan']]], $k['alasan']);
@@ -843,12 +1076,12 @@ class Gerbang
         $input = (array) ($job->input ?? []);
         $goalId = (int) ($input['goal_id'] ?? 0);
 
-        // Caption menempel ke desain yang sudah ada kalau tujuannya sama.
-        // Kalau tidak ada, konten berdiri sendiri tanpa gambar -- tetap
-        // berguna, dan jelas kelihatan di paketnya.
-        $konten = $goalId > 0
-            ? AiContent::where('goal_id', $goalId)->where('status', AiContent::STATUS_DRAF)->orderByDesc('id')->first()
-            : null;
+        // Caption menempel ke DESAIN YANG SAMA yang dilihat Publisher waktu
+        // menulisnya (Katalog::desainUntuk, urutan yang sama dengan waktu
+        // promptnya dibangun). Sebelum D-072 pencariannya hanya lewat
+        // `goal_id`, jadi job dari pesan Telegram selalu membuat baris baru
+        // tanpa gambar -- itu sebabnya paket #9 dan #11 keluar "caption saja".
+        $konten = Katalog::desainUntuk($job, $produk);
 
         if (! $konten) {
             $konten = AiContent::create([
@@ -856,6 +1089,7 @@ class Gerbang
                 'step_id' => ($input['step_id'] ?? null) ?: null,
                 'job_id' => $job->id,
                 'employee_id' => $karyawan->id,
+                'product_id' => $produk?->id,
                 'judul' => $k['title'],
                 'status' => AiContent::STATUS_DRAF,
             ]);
@@ -865,8 +1099,52 @@ class Gerbang
             'caption' => $k['caption'],
             'hashtag' => $k['hashtag'],
             'jadwal_at' => $k['jadwal'],
+            'product_id' => $konten->product_id ?: $produk?->id,
             'status' => AiContent::STATUS_MENUNGGU,
         ]);
+
+        // PAKET TANPA GAMBAR TIDAK MINTA IZIN TERBIT (D-072).
+        //
+        // Sebelum ini approval tetap dibuat, tetap bisa disetujui, dan
+        // hasilnya "Paket siap posting sudah dikirim (caption saja, gambarnya
+        // tidak ada)" -- sesuatu yang tidak bisa diposting disebut siap
+        // posting. Caption-nya TIDAK dibuang: ia tersimpan sebagai draf dan
+        // bisa dipakai begitu desainnya ada, jadi pekerjaan modelnya tidak
+        // hangus.
+        if (! $konten->punyaGambar()) {
+            $konten->update([
+                'status' => AiContent::STATUS_DRAF,
+                'alasan' => 'belum ada gambar, jadi belum boleh minta izin terbit',
+            ]);
+
+            $teks = 'Caption sudah jadi tapi BELUM ada gambarnya, jadi saya tidak'
+                ."\nmeminta izin terbit. Paket tanpa PNG bukan paket siap posting."
+                ."\n\nTersimpan sebagai draf: konten #".$konten->id.' — '.$konten->judul
+                ."\nProduk: ".($produk?->nama ?? 'belum ditentukan')
+                ."\nCaption: ".implode(', ', array_keys($k['caption']))
+                ."\n\nMinta Designer membuat kartunya dulu, lalu suruh saya"
+                ."\nmenyusun caption lagi — caption ini tetap ada di BayTasks.";
+
+            $this->tutupJob($job, AiJob::STATUS_DONE, [
+                'type' => 'konten',
+                'title' => $konten->judul,
+                'konten_id' => $konten->id,
+                'product_id' => $produk?->id,
+                'tanpa_gambar' => true,
+                'klaim' => $k['klaim'],
+            ]);
+
+            $this->balasDanCatat($karyawan, $job, $chatId, $teks);
+
+            return ['http' => 200, 'body' => [
+                'success' => true,
+                'tipe' => 'konten',
+                'konten_id' => $konten->id,
+                'approval_id' => null,
+                'tanpa_gambar' => true,
+                'balasan' => $teks,
+            ]];
+        }
 
         $approval = Approval::create([
             'job_id' => $job->id,
@@ -889,7 +1167,9 @@ class Gerbang
 
         $ringkas = 'Minta izin terbitkan konten.'
             ."\n".$konten->judul
-            .($konten->punyaGambar() ? "\nGambar: ada" : "\nGambar: BELUM ADA")
+            ."\nProduk: ".($produk?->nama ?? 'belum ditentukan')
+            ."\nGambar: ".basename((string) $konten->gambar_path)
+                .' (konten #'.$konten->id.')'
             .($k['jadwal'] ? "\nUsul terbit: ".substr((string) $k['jadwal'], 0, 16).' WIB' : '')
             ."\nCaption: ".implode(', ', array_keys($k['caption']));
 
@@ -912,7 +1192,8 @@ class Gerbang
                 $baris[] = '  '.$kode.': '.implode(', ', $temuan);
             }
 
-            $ringkas .= "\n\nKLAIM TANPA DATA — tidak ada di fakta produk brand kit:\n"
+            $ringkas .= "\n\nKLAIM TANPA DATA — tidak ada di fakta produk "
+                .($produk?->nama ?? 'produk ini').":\n"
                 .implode("\n", $baris)
                 ."\nPeriksa dulu sebelum menyetujui, atau sunting caption-nya di BayTasks.";
         }
@@ -920,10 +1201,12 @@ class Gerbang
         $ringkas .= "\n\nBerlaku ".Approval::JAM_KEDALUWARSA
             .' jam. Bisa juga diputuskan dari halaman Kantor AI di BayTasks.';
 
-        $kirim = $this->tg->kirimPesan($ringkas, $chatId, $karyawan->code, [[
-            ['text' => 'Terbitkan', 'callback_data' => 'a|ya|'.$approval->id],
-            ['text' => 'Jangan', 'callback_data' => 'a|tidak|'.$approval->id],
-        ]]);
+        $kirim = $this->tg->kirimPesan(
+            $ringkas,
+            $chatId,
+            $karyawan->code,
+            Keputusan::tombolKonten($approval->id),
+        );
 
         if ($kirim['message_id'] !== null) {
             $approval->update(['tg_message_id' => $kirim['message_id']]);

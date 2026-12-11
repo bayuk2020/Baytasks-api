@@ -20,6 +20,11 @@ class AiContent extends Model
         'step_id',
         'job_id',
         'employee_id',
+        // Tanpa baris ini Eloquent membuang `product_id` DIAM-DIAM di
+        // create() dan update(). Terukur: konten #27 lahir dengan
+        // product_id NULL walaupun produknya sudah ditentukan dengan benar
+        // (D-072).
+        'product_id',
         'judul',
         'konsep',
         'html',

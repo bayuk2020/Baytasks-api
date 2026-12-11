@@ -1090,6 +1090,8 @@ class TelegramPalsu extends TelegramKantorAi
 
     public array $callback = [];
 
+    public array $foto = [];
+
     private int $messageId = 9000;
 
     public function kirimPesan(
@@ -1097,10 +1099,34 @@ class TelegramPalsu extends TelegramKantorAi
         ?string $chatId = null,
         ?string $kode = null,
         ?array $tombol = null,
+        bool $mintaBalasan = false,
     ): array {
         $this->messageId++;
         $this->terkirim[] = [
             'teks' => $pesan, 'chat_id' => $chatId, 'kode' => $kode, 'tombol' => $tombol,
+            'minta_balasan' => $mintaBalasan,
+        ];
+
+        return ['ok' => true, 'message_id' => $this->messageId, 'http' => 200];
+    }
+
+    /**
+     * Foto palsu: dicatat, dan dianggap berhasil.
+     *
+     * Perlu sejak D-072: paket siap posting WAJIB membawa PNG, dan
+     * `Keputusan::terbitkan` sekarang membaca hasil `kirimFoto` — gambar
+     * yang gagal terkirim membuat paketnya tidak lagi disebut siap posting.
+     * Tanpa palsu ini, tes akan benar-benar memanggil Telegram.
+     */
+    public function kirimFoto(
+        string $path,
+        string $keterangan = '',
+        ?string $chatId = null,
+        ?string $kode = null,
+    ): array {
+        $this->messageId++;
+        $this->foto[] = [
+            'path' => $path, 'keterangan' => $keterangan, 'chat_id' => $chatId, 'kode' => $kode,
         ];
 
         return ['ok' => true, 'message_id' => $this->messageId, 'http' => 200];

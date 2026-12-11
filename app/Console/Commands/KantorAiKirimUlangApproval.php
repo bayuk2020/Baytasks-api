@@ -2,9 +2,10 @@
 
 namespace App\Console\Commands;
 
-use App\Models\AiBrandKit;
 use App\Models\AiContent;
+use App\Models\AiProduct;
 use App\Models\Approval;
+use App\Services\KantorAi\Keputusan;
 use App\Services\KantorAi\PemeriksaKlaim;
 use App\Services\KantorAi\SkemaPublisher;
 use App\Services\KantorAi\TelegramKantorAi;
@@ -82,7 +83,11 @@ class KantorAiKirimUlangApproval extends Command
         // seminggu" dan "warnanya belum turun", dua-duanya tidak ada di data.
         // Pintu yang menjaga hanya pada kiriman pertama bukan pintu.
         if ($konten) {
-            $fakta = AiBrandKit::aktif()?->faktaBersih() ?? [];
+            // Fakta milik PRODUK konten ini, bukan satu daftar global
+            // (D-072). Konten tanpa produk tidak punya satu fakta pun yang
+            // sah -- jadi setiap klaim di dalamnya memang klaim tanpa data.
+            $produk = $konten->product_id ? AiProduct::find($konten->product_id) : null;
+            $fakta = $produk?->faktaBersih() ?? [];
             $baris = [];
 
             foreach ((array) ($konten->caption ?? []) as $platform => $isi) {
@@ -93,8 +98,23 @@ class KantorAiKirimUlangApproval extends Command
                 }
             }
 
+            // Teks KARTU ikut diperiksa, bukan hanya caption. Klaim di dalam
+            // gambar justru yang paling sulit dicabut: caption bisa disunting
+            // sebelum diposting, gambar harus dirender ulang.
+            if ($konten->html) {
+                $temuan = PemeriksaKlaim::tanpaData(
+                    PemeriksaKlaim::teksHtml((string) $konten->html),
+                    $fakta
+                );
+
+                if ($temuan !== []) {
+                    $baris[] = '  kartu (teks di gambar): '.implode(', ', $temuan);
+                }
+            }
+
             if ($baris !== []) {
-                $teks .= 'KLAIM TANPA DATA — tidak ada di fakta produk brand kit:'.PHP_EOL
+                $teks .= 'KLAIM TANPA DATA — tidak ada di fakta produk '
+                    .($produk?->nama ?? '(produk belum ditentukan)').':'.PHP_EOL
                     .implode(PHP_EOL, $baris).PHP_EOL
                     .'Periksa dulu sebelum menyetujui, atau sunting caption-nya di BayTasks.'
                     .PHP_EOL.PHP_EOL;
@@ -103,10 +123,7 @@ class KantorAiKirimUlangApproval extends Command
 
         $teks .= 'Berlaku sampai '.$approval->expires_at.'.';
 
-        $kirim = $tg->kirimPesan($teks, $chat, $kode, [[
-            ['text' => 'Terbitkan', 'callback_data' => 'a|ya|'.$approval->id],
-            ['text' => 'Jangan', 'callback_data' => 'a|tidak|'.$approval->id],
-        ]]);
+        $kirim = $tg->kirimPesan($teks, $chat, $kode, Keputusan::tombolKonten($approval->id));
 
         if (! ($kirim['ok'] ?? false)) {
             $this->error('Telegram menolak: HTTP '.($kirim['http'] ?? 0));

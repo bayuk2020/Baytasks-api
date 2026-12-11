@@ -100,6 +100,7 @@ class TelegramKantorAi
      * diedit setelah keputusan datang dari pintu yang lain.
      *
      * @param  array|null  $tombol  inline keyboard: [[['text'=>..,'callback_data'=>..]]]
+     * @param  bool  $mintaBalasan  buka kotak balasan Telegram (force_reply)
      * @return array{ok: bool, message_id: ?int, http: int}
      */
     public function kirimPesan(
@@ -107,6 +108,7 @@ class TelegramKantorAi
         ?string $chatId = null,
         ?string $kode = null,
         ?array $tombol = null,
+        bool $mintaBalasan = false,
     ): array {
         $chatId ??= (string) config('kantor_ai.telegram.chat_id', '');
 
@@ -118,6 +120,15 @@ class TelegramKantorAi
 
         if ($tombol !== null && $tombol !== []) {
             $body['reply_markup'] = ['inline_keyboard' => $tombol];
+        }
+
+        // `force_reply`: Telegram membuka kotak balasan yang sudah menempel
+        // ke pesan ini. Itu yang membuat jawaban bebas-teks bisa dikenali
+        // tanpa menyimpan state "sedang menunggu jawaban" di mana pun —
+        // update yang masuk membawa `reply_to_message.message_id` sendiri
+        // (D-072, alasan penolakan).
+        if ($mintaBalasan) {
+            $body['reply_markup'] = ['force_reply' => true, 'selective' => false];
         }
 
         $r = $this->panggil('sendMessage', $body, $kode, $chatId);

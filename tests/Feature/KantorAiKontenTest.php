@@ -2,7 +2,7 @@
 
 namespace Tests\Feature;
 
-use App\Models\AiBrandKit;
+use App\Models\AiBrand;
 use App\Models\AiContent;
 use App\Models\AiEmployee;
 use App\Services\KantorAi\Alat;
@@ -86,15 +86,22 @@ class KantorAiKontenTest extends TestCase
         $this->assertNotEmpty($h['peringatan']);
     }
 
-    public function test_brand_kit_masuk_ke_bagian_dinamis_bukan_statis(): void
+    /**
+     * Sejak D-072 yang masuk ke bagian dinamis adalah BRAND katalog, bukan
+     * brand kit — tapi alasannya persis sama, jadi tesnya tetap ada.
+     */
+    public function test_brand_katalog_masuk_ke_bagian_dinamis_bukan_statis(): void
     {
-        AiBrandKit::query()->update(['is_active' => false]);
+        $unik = uniqid();
 
-        AiBrandKit::create([
-            'nama' => 'Uji Kit',
+        AiBrand::query()->update(['is_active' => false]);
+
+        AiBrand::create([
+            'nama' => 'Uji Brand '.$unik,
+            'slug' => 'uji-brand-'.$unik,
             'warna' => ['utama' => '#123456'],
             'font' => '"Segoe UI", sans-serif',
-            'nada' => 'Nada uji yang khas',
+            'gaya_bahasa' => 'Nada uji yang khas',
             'is_active' => true,
         ]);
 
@@ -328,12 +335,23 @@ class KantorAiKontenTest extends TestCase
             'input' => ['pesan' => 'uji'],
         ]);
 
+        // PNG sungguhan: sejak D-072 paket tanpa gambar TIDAK pernah disebut
+        // siap posting, jadi tes "terbit berhasil" harus memberi gambarnya.
+        $png = storage_path('app/kantor-ai/uji-terbit-'.uniqid().'.png');
+        @mkdir(dirname($png), 0777, true);
+        file_put_contents($png, base64_decode(
+            'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8AAAwAB/AF+zj0AAAAASUVORK5CYII='
+        ));
+
         $konten = AiContent::create([
             'job_id' => $job->id,
             'employee_id' => $publisher->id,
             'judul' => 'Uji terbit',
             'caption' => ['ig' => 'caption instagram uji', 'threads' => 'caption threads uji'],
             'hashtag' => ['#uji'],
+            'gambar_path' => $png,
+            'gambar_lebar' => 1080,
+            'gambar_tinggi' => 1080,
             'status' => AiContent::STATUS_MENUNGGU,
         ]);
 
@@ -352,7 +370,7 @@ class KantorAiKontenTest extends TestCase
         {
             public function __construct(public &$jejak) {}
 
-            public function kirimPesan(string $pesan, ?string $chatId = null, ?string $kode = null, ?array $tombol = null): array
+            public function kirimPesan(string $pesan, ?string $chatId = null, ?string $kode = null, ?array $tombol = null, bool $mintaBalasan = false): array
             {
                 $this->jejak[] = ['jenis' => 'teks', 'isi' => $pesan];
 
@@ -390,6 +408,83 @@ class KantorAiKontenTest extends TestCase
 
         $this->assertFalse($lagi['menang'] ?? true, 'keputusan kedua harus kalah');
         $this->assertCount($sebelum, $tg->jejak, 'paket tidak boleh dikirim dua kali');
+
+        // Fotonya memang ikut: itu syarat "siap posting", bukan tambahan.
+        $this->assertNotEmpty(array_filter($tg->jejak, fn ($j) => $j['jenis'] === 'foto'));
+
+        @unlink($png);
+    }
+
+    /**
+     * Dan tanpa PNG, "Terbitkan" tidak menghasilkan paket siap posting
+     * (D-072). Keputusannya tetap menang — Bayu memang menekan tombolnya —
+     * tapi kontennya kembali `draf` dengan alasan tertulis, karena caption
+     * tanpa gambar bukan sesuatu yang bisa diposting.
+     */
+    public function test_terbit_tanpa_gambar_tidak_jadi_paket_siap_posting(): void
+    {
+        $publisher = AiEmployee::where('code', 'publisher')->firstOrFail();
+
+        $job = \App\Models\AiJob::create([
+            'employee_id' => $publisher->id,
+            'source' => 'uji',
+            'status' => \App\Models\AiJob::STATUS_WAITING_APPROVAL,
+            'input' => ['pesan' => 'uji'],
+        ]);
+
+        $konten = AiContent::create([
+            'job_id' => $job->id,
+            'employee_id' => $publisher->id,
+            'judul' => 'Uji terbit tanpa gambar',
+            'caption' => ['ig' => 'caption tanpa gambar'],
+            'hashtag' => ['#uji'],
+            'status' => AiContent::STATUS_MENUNGGU,
+        ]);
+
+        $approval = \App\Models\Approval::create([
+            'job_id' => $job->id,
+            'summary' => 'Terbitkan konten: Uji terbit tanpa gambar',
+            'payload' => ['aksi' => 'terbit', 'konten_id' => $konten->id],
+            'status' => \App\Models\Approval::STATUS_PENDING,
+            'expires_at' => now()->addHours(72),
+            'tg_chat_id' => '123',
+        ]);
+
+        $terkirim = [];
+        $tg = new class($terkirim) extends \App\Services\KantorAi\TelegramKantorAi
+        {
+            public function __construct(public &$jejak) {}
+
+            public function kirimPesan(string $pesan, ?string $chatId = null, ?string $kode = null, ?array $tombol = null, bool $mintaBalasan = false): array
+            {
+                $this->jejak[] = ['jenis' => 'teks', 'isi' => $pesan];
+
+                return ['ok' => true, 'message_id' => 1, 'http' => 200];
+            }
+
+            public function kirimFoto(string $path, string $keterangan = '', ?string $chatId = null, ?string $kode = null): array
+            {
+                $this->jejak[] = ['jenis' => 'foto', 'isi' => $path];
+
+                return ['ok' => true, 'message_id' => 2, 'http' => 200, 'sebagai' => 'photo'];
+            }
+        };
+
+        $this->app->instance(\App\Services\KantorAi\TelegramKantorAi::class, $tg);
+
+        app(\App\Services\KantorAi\Keputusan::class)
+            ->putuskan($approval, \App\Models\Approval::STATUS_APPROVED, 'uji');
+
+        $konten->refresh();
+
+        $this->assertSame(AiContent::STATUS_DRAF, $konten->status);
+        $this->assertNull($konten->terkirim_at);
+        $this->assertSame([], array_filter($tg->jejak, fn ($j) => $j['jenis'] === 'foto'));
+        $teks = implode("\n", array_column(array_filter($tg->jejak, fn ($j) => $j['jenis'] === 'teks'), 'isi'));
+
+        // Dan Bayu diberi tahu KENAPA, bukan dibiarkan menebak.
+        $this->assertStringContainsString('TIDAK dikirim sebagai siap posting', $teks);
+        $this->assertStringContainsString('PNG', $teks);
     }
 
     public function test_token_karyawan_tidak_pernah_jatuh_ke_bot_produksi(): void

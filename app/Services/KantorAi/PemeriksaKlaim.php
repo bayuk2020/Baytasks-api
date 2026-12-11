@@ -4,7 +4,8 @@ namespace App\Services\KantorAi;
 
 /**
  * Penjaga klaim produk: apa yang ditulis Designer dan Publisher tentang
- * barangnya harus ada di "fakta produk" brand kit.
+ * barangnya harus ada di `ai_products.fakta` produk yang sedang dikerjakan
+ * (D-072; sebelumnya "fakta produk" di brand kit tunggal).
  *
  * Kenapa penjaganya di PINTU KELUAR dan bukan cuma di prompt: prompt adalah
  * permintaan, dan model yang diminta "jangan mengarang" tetap mengarang
@@ -62,6 +63,24 @@ final class PemeriksaKlaim
         '/\b(?:sudah|telah)\s+(?:terjual|dipakai|dipercaya|digunakan)\b/u',
         '/\b(?:ribuan|puluhan|ratusan|\d+)\s+(?:pelanggan|pembeli|atlet|pesilat|perguruan|sekolah)\b/u',
         '/\b(?:kata|menurut|testimoni)\s+(?:pelanggan|pembeli|atlet|pesilat)\b/u',
+
+        // TESTIMONI ORANG PERTAMA. Ditambahkan 2026-12-11 dari keluaran
+        // NYATA: caption konten #2 dibuka dengan "Jersey silat yang saya
+        // pakai sendiri buat latihan, jadi saya tahu rasanya" dan ditutup
+        // "Dipakai sendiri, bukan sekadar jualan". Tidak ada satu pun baris
+        // data yang mengatakan Bayu memakai barangnya; modelnya mengarang
+        // pengalaman pribadi ATAS NAMA BAYU. Itu kelas klaim yang paling
+        // berat di daftar ini -- pembeli tidak bisa memeriksanya, dan yang
+        // dipertaruhkan nama orangnya, bukan sifat barangnya.
+        //
+        // Yang dicari: orang pertama + kata kerja memakai/mencoba/
+        // membuktikan. "saya jawab", "kami bantu jawab", "saya kirim" TIDAK
+        // ikut: itu janji layanan, bukan klaim pengalaman atas produk.
+        '/\b(?:saya|aku|gue|gua|kami|kita)\s+(?:yang\s+|sudah\s+|udah\s+|pernah\s+|selalu\s+|juga\s+)*(?:pakai|memakai|makai|make|coba|mencoba|nyoba|nyobain|uji|menguji|tes|buktikan|membuktikan|rasakan|merasakan|rasain|jahit|menjahit|produksi|memproduksi)\b/u',
+        '/\b(?:pakai|dipakai|dipake|coba|dicoba|diuji|dites|ditest|jahit|dijahit)\s+sendiri\b/u',
+        '/\b(?:saya|aku|gue|kami)\s+tahu\s+(?:rasanya|bedanya|kualitasnya|hasilnya)\b/u',
+        '/\bpengalaman\s+(?:saya|aku|kami|pribadi|sendiri)\b/u',
+        '/\bbukan\s+(?:sekadar|sekedar|cuma|hanya)\s+(?:jualan|dagang|dagangan|cerita)\b/u',
     ];
 
     /**

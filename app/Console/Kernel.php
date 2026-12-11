@@ -171,6 +171,39 @@ class Kernel extends ConsoleKernel
             ->appendOutputTo(storage_path('logs/kantor_ai.log'));
 
         /**
+         * FASE 4 -- penjaga workflow n8n, tiap 5 menit (D-072).
+         *
+         * Ada karena kegagalan yang sudah terjadi DUA KALI: `n8n
+         * import:workflow` menonaktifkan workflow yang diimpornya (D-067),
+         * dan gerbang yang nonaktif membuat Telegram menerima 404 untuk
+         * SETIAP update -- seluruh pesan masuk hilang tanpa satu baris pun
+         * di `ai_jobs` dan tanpa error di mana pun. Dari sisi Bayu, keempat
+         * botnya sekadar diam.
+         *
+         * Pemeriksaannya sengaja tidak memakai uang: workflow job hanya
+         * dicek TERDAFTAR atau tidak (GET, dibaca dari kalimat 404-nya),
+         * karena POST ke situ akan menjalankan sesuatu.
+         *
+         * Tidak `throw` seperti dispatcher: penjaga yang gagal tidak boleh
+         * menjatuhkan putaran scheduler lainnya.
+         */
+        $schedule
+            ->call(function () {
+                try {
+                    app(\App\Services\KantorAi\JagaN8n::class)->putaran();
+                } catch (\Throwable $e) {
+                    \Illuminate\Support\Facades\Log::channel('stack')->error(
+                        'Penjaga n8n gagal: '.$e->getMessage(),
+                        ['file' => $e->getFile(), 'line' => $e->getLine()]
+                    );
+                }
+            })->name('kantor-ai-jaga-n8n')
+            ->everyFiveMinutes()
+            ->timezone('Asia/Jakarta')
+            ->withoutOverlapping()
+            ->appendOutputTo(storage_path('logs/kantor_ai.log'));
+
+        /**
          * FASE 3 -- satu putaran CEO untuk tujuan yang sudah waktunya,
          * tiap 15 menit.
          *

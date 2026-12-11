@@ -18,6 +18,10 @@ class AiGoal extends Model
 
     protected $fillable = [
         'employee_id',
+        // Produk tujuan ini, kalau sudah ditentukan. Harus ada di sini, bukan
+        // hanya di migrasi: tanpa baris ini Eloquent membuang nilainya
+        // diam-diam (D-072).
+        'product_id',
         'tujuan',
         'status',
         'putaran',

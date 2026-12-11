@@ -30,6 +30,29 @@ class Keputusan
     public function __construct(private TelegramKantorAi $tg) {}
 
     /**
+     * Tombol approval konten. SATU daftar, dipakai Gerbang (approval baru)
+     * dan `kantor-ai:kirim-ulang-approval`.
+     *
+     * Satu tempat karena dua daftar yang terpisah memang sudah pernah
+     * berbeda isinya, dan tidak ada yang memberi tahu. Tombol ketiga
+     * ("Tolak + alasan") hanya berguna kalau muncul di SEMUA pintu (D-072).
+     *
+     * @return array<int, array<int, array{text: string, callback_data: string}>>
+     */
+    public static function tombolKonten(int $approvalId): array
+    {
+        return [
+            [
+                ['text' => 'Terbitkan', 'callback_data' => 'a|ya|'.$approvalId],
+                ['text' => 'Jangan', 'callback_data' => 'a|tidak|'.$approvalId],
+            ],
+            [
+                ['text' => 'Tolak + alasan', 'callback_data' => 'a|alasan|'.$approvalId],
+            ],
+        ];
+    }
+
+    /**
      * @param  string  $via  'telegram' | 'baytasks'
      * @return array{menang: bool, singkat: string, pesan: string, status: string}
      */
@@ -146,6 +169,32 @@ class Keputusan
         $kode = $this->kodeKaryawan($approval);
         $chat = (string) ($approval->tg_chat_id ?: config('kantor_ai.telegram.chat_id', ''));
 
+        // TANPA PNG BUKAN PAKET SIAP POSTING (D-072).
+        //
+        // Pintu pertama ada di Publisher: approval tanpa gambar tidak lagi
+        // dibuat. Pintu ini yang kedua, untuk approval yang lahir SEBELUM
+        // aturan itu ada dan untuk berkas yang terhapus di antara izin dan
+        // keputusan. Kontennya tidak ditandai `terkirim`: statusnya kembali
+        // ke `draf`, jadi caption-nya tetap ada dan bisa dipakai begitu
+        // gambarnya jadi.
+        if (! $konten->punyaGambar()) {
+            $konten->update([
+                'status' => AiContent::STATUS_DRAF,
+                'alasan' => 'disetujui tapi tidak ada PNG, jadi tidak dikirim sebagai siap posting',
+            ]);
+
+            $pesan = 'Disetujui, tapi paketnya TIDAK dikirim sebagai siap posting:'
+                ."\ntidak ada PNG di konten #".$konten->id.'.'
+                .($konten->gambar_path ? "\nBerkas yang dicatat tidak ada lagi: "
+                    .basename((string) $konten->gambar_path) : '')
+                ."\n\nCaption-nya tetap tersimpan sebagai draf. Suruh Designer"
+                ."\nmembuat kartunya, lalu minta izin terbit lagi.";
+
+            $this->tg->kirimPesan($pesan, $chat, $kode);
+
+            return $pesan;
+        }
+
         $teks = SkemaPublisher::paket(
             (string) $konten->judul,
             (array) ($konten->caption ?? []),
@@ -153,19 +202,33 @@ class Keputusan
             $konten->jadwal_at?->format('Y-m-d H:i:s'),
         );
 
-        $adaGambar = $konten->punyaGambar();
+        // Gambar dulu, lalu caption sebagai pesan terpisah. Caption Telegram
+        // dibatasi 1024 karakter, sementara caption Instagram saja boleh
+        // 2200 -- menempelkannya ke foto akan memotong justru bagian yang
+        // mau Bayu salin.
+        $foto = $this->tg->kirimFoto(
+            (string) $konten->gambar_path,
+            'Terbit: '.$konten->judul,
+            $chat,
+            $kode,
+        );
 
-        if ($adaGambar) {
-            // Gambar dulu, lalu caption sebagai pesan terpisah. Caption
-            // Telegram dibatasi 1024 karakter, sementara caption Instagram
-            // saja boleh 2200 -- menempelkannya ke foto akan memotong
-            // justru bagian yang mau Bayu salin.
-            $this->tg->kirimFoto(
-                (string) $konten->gambar_path,
-                'Terbit: '.$konten->judul,
-                $chat,
-                $kode,
-            );
+        // Gambarnya gagal terkirim: paketnya tetap tidak "siap posting".
+        // Caption tanpa gambar adalah separuh paket, dan separuh paket yang
+        // disebut selesai adalah kegagalan yang tidak kelihatan.
+        if (! ($foto['ok'] ?? false)) {
+            $konten->update([
+                'status' => AiContent::STATUS_DRAF,
+                'alasan' => 'PNG gagal terkirim ke Telegram (HTTP '.($foto['http'] ?? 0).')',
+            ]);
+
+            $pesan = 'Disetujui, tapi gambarnya GAGAL terkirim (HTTP '.($foto['http'] ?? 0).'),'
+                ."\njadi paketnya tidak saya sebut siap posting. Caption tetap"
+                ."\ntersimpan di konten #".$konten->id.'.';
+
+            $this->tg->kirimPesan($pesan, $chat, $kode);
+
+            return $pesan;
         }
 
         $this->tg->kirimPesan($teks, $chat, $kode);
@@ -175,8 +238,8 @@ class Keputusan
             'terkirim_at' => WaktuKantorAi::untukDatabase(WaktuKantorAi::sekarang()),
         ]);
 
-        return 'Disetujui. Paket siap posting sudah dikirim'
-            .($adaGambar ? ' (gambar + caption).' : ' (caption saja, gambarnya tidak ada).')
+        return 'Disetujui. Paket siap posting sudah dikirim: gambar '
+            .basename((string) $konten->gambar_path).' + caption.'
             .' API sosmed belum dipasang, jadi penerbitannya masih manual.';
     }
 

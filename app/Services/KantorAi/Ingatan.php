@@ -139,6 +139,26 @@ class Ingatan
             return [];
         }
 
+        // Catatan WAJIB lebih dulu, tanpa ikut peringkat (D-072). Alasan Bayu
+        // menolak sebuah konten harus terbaca di pekerjaan berikutnya, dan
+        // kalimat alasan itu hampir tidak pernah punya kata yang sama dengan
+        // pekerjaan barunya -- peringkat tumpang-tindih kata justru akan
+        // membuangnya di saat ia paling perlu dibaca.
+        $wajib = $semua->where('bobot', '>=', AiNote::BOBOT_WAJIB)
+            ->sortByDesc('id')
+            ->take(min(AiNote::BATAS_WAJIB, $batas))
+            ->values();
+
+        $sisa = max(0, $batas - $wajib->count());
+
+        if ($sisa === 0) {
+            return $wajib->all();
+        }
+
+        $idWajib = $wajib->pluck('id')->all();
+        $semua = $semua->whereNotIn('id', $idWajib)->values();
+        $batas = $sisa;
+
         $kata = $this->kataKunci($pesan);
 
         $berskor = $semua->map(function (AiNote $n) use ($kata) {
@@ -154,7 +174,7 @@ class Ingatan
             ->take($batas)
             ->values();
 
-        return $berskor->pluck('note')->all();
+        return array_merge($wajib->all(), $berskor->pluck('note')->all());
     }
 
     /**
@@ -177,6 +197,7 @@ class Ingatan
         string $judul,
         string $isi,
         string $sumber = AiNote::SUMBER_BAYU,
+        ?int $bobot = null,
     ): array {
         $judul = trim(mb_substr($judul, 0, 120));
         $isi = trim($isi);
@@ -189,16 +210,54 @@ class Ingatan
             return ['ok' => false, 'alasan' => 'mengandung nomor telepon', 'note' => null];
         }
 
-        $bobot = $sumber === AiNote::SUMBER_BAYU ? AiNote::BOBOT_BAYU : AiNote::BOBOT_KARYAWAN;
+        // Bobot yang diminta pemanggil hanya boleh sampai BOBOT_WAJIB, dan
+        // hanya untuk catatan dari BAYU: catatan yang lahir dari kesimpulan
+        // model atas teks pesan tidak boleh memberi dirinya hak "selalu
+        // dibaca" (aturan keras #7).
+        $diminta = $bobot !== null && $sumber === AiNote::SUMBER_BAYU
+            ? max(AiNote::BOBOT_BAYU, min(AiNote::BOBOT_WAJIB, $bobot))
+            : null;
+
+        $bobot = $diminta
+            ?? ($sumber === AiNote::SUMBER_BAYU ? AiNote::BOBOT_BAYU : AiNote::BOBOT_KARYAWAN);
 
         $note = AiNote::updateOrCreate(
             ['employee_id' => $karyawan->id, 'judul' => $judul],
             ['isi' => $isi, 'sumber' => $sumber, 'bobot' => $bobot],
         );
 
+        if ($bobot >= AiNote::BOBOT_WAJIB) {
+            $this->turunkanWajibLama($karyawan);
+        }
+
         $this->pangkas($karyawan);
 
         return ['ok' => true, 'alasan' => '', 'note' => $note];
+    }
+
+    /**
+     * Sisakan BATAS_WAJIB catatan wajib yang terbaru; yang lebih tua
+     * diturunkan ke bobot Bayu biasa (D-072).
+     *
+     * Tidak dihapus: alasan penolakan lama tetap berguna waktu Bayu
+     * menanyakannya, dan tetap bisa menang lewat peringkat relevansi. Yang
+     * dicabut hanya haknya ikut di SETIAP panggilan, karena hak itu dibayar
+     * dengan token selamanya.
+     */
+    public function turunkanWajibLama(AiEmployee $karyawan): int
+    {
+        $simpan = AiNote::query()
+            ->where('employee_id', $karyawan->id)
+            ->where('bobot', '>=', AiNote::BOBOT_WAJIB)
+            ->orderByDesc('id')
+            ->limit(AiNote::BATAS_WAJIB)
+            ->pluck('id');
+
+        return AiNote::query()
+            ->where('employee_id', $karyawan->id)
+            ->where('bobot', '>=', AiNote::BOBOT_WAJIB)
+            ->whereNotIn('id', $simpan)
+            ->update(['bobot' => AiNote::BOBOT_BAYU, 'updated_at' => now()]);
     }
 
     /**

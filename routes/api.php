@@ -44,6 +44,7 @@ use App\Http\Controllers\Api\N8n\JobController as N8nJobController;
 use App\Http\Controllers\Api\N8n\LlmController as N8nLlmController;
 use App\Http\Controllers\Api\N8n\GerbangController;
 use App\Http\Controllers\Api\KantorAi\ApprovalController as KantorAiApprovalController;
+use App\Http\Controllers\Api\KantorAi\KatalogController as KantorAiKatalogController;
 use App\Http\Controllers\Api\KantorAi\PapanController as KantorAiPapanController;
 use App\Http\Controllers\Api\KantorAi\TujuanController as KantorAiTujuanController;
 
@@ -346,4 +347,14 @@ Route::prefix('kantor-ai')->group(function () {
     Route::get('tujuan', [KantorAiTujuanController::class, 'index']);
     Route::post('tujuan', [KantorAiTujuanController::class, 'store']);
     Route::post('tujuan/{id}/putaran', [KantorAiTujuanController::class, 'putaran']);
+
+    // FASE 4 (lanjutan): katalog brand + produk (D-072). Fakta produk adalah
+    // satu-satunya sumber klaim yang sah, jadi harus bisa diisi dari layar —
+    // daftar yang hanya bisa diisi lewat terminal akan tetap kosong.
+    Route::get('katalog', [KantorAiKatalogController::class, 'index']);
+    Route::post('katalog/brand', [KantorAiKatalogController::class, 'storeBrand']);
+    Route::put('katalog/brand/{id}', [KantorAiKatalogController::class, 'updateBrand']);
+    Route::post('katalog/produk', [KantorAiKatalogController::class, 'storeProduct']);
+    Route::put('katalog/produk/{id}', [KantorAiKatalogController::class, 'updateProduct']);
+    Route::post('katalog/produk/{id}/arsip', [KantorAiKatalogController::class, 'arsipProduct']);
 });

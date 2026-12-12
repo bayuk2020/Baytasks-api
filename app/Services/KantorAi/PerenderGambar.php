@@ -35,6 +35,14 @@ class PerenderGambar
     public const TINGGI = 1080;
 
     /**
+     * Berapa kali satu HTML dicoba dirender sebelum menyerah.
+     *
+     * Dua, bukan lebih: kalau Chrome mati dua kali berturut-turut, sebabnya
+     * bukan lagi kebetulan dan percobaan ketiga hanya menahan job lebih lama.
+     */
+    public const PERCOBAAN_RENDER = 2;
+
+    /**
      * Render satu HTML jadi PNG.
      *
      * @return array{ok: bool, path: string, bytes: int, lebar: int, tinggi: int, ms: int, error: string}
@@ -77,20 +85,49 @@ class PerenderGambar
 
         $perintah = $this->perintah($browser, $sumber, $tujuan, $lebar, $tinggi);
 
+        // Dua percobaan, bukan satu.
+        //
+        // Chrome di mesin ini kadang mati sebelum menulis PNG ketika RAM-nya
+        // sempit (terukur 2026-12-13: job 1990 berhasil, lalu 1991, 1992,
+        // 1999 dan 2000 gagal dengan kode -2147483645, sementara proses lain
+        // di mesin yang sama juga gagal dibuat). Render ulang GRATIS — yang
+        // mahal panggilan modelnya, dan HTML-nya sudah di tangan. Percobaan
+        // kedua jauh lebih murah daripada satu job Designer baru.
         $keluaran = [];
         $kode = 0;
-        exec($perintah, $keluaran, $kode);
 
-        $ms = (int) round((microtime(true) - $mulai) * 1000);
+        for ($coba = 1; $coba <= self::PERCOBAAN_RENDER; $coba++) {
+            $keluaran = [];
+            $kode = 0;
+            exec($perintah, $keluaran, $kode);
 
-        if (! is_file($tujuan) || filesize($tujuan) === 0) {
+            if (is_file($tujuan) && filesize($tujuan) > 0) {
+                break;
+            }
+
             Log::warning('[KantorAi] Render gambar gagal.', [
+                'percobaan' => $coba.'/'.self::PERCOBAAN_RENDER,
                 'kode' => $kode,
                 'keluaran' => implode(' | ', array_slice($keluaran, -3)),
             ]);
 
+            if ($coba < self::PERCOBAAN_RENDER) {
+                // Jeda pendek supaya Chrome sebelumnya benar-benar keluar dan
+                // melepas profilnya.
+                sleep(2);
+
+                if (is_file($tujuan)) {
+                    @unlink($tujuan);
+                }
+            }
+        }
+
+        $ms = (int) round((microtime(true) - $mulai) * 1000);
+
+        if (! is_file($tujuan) || filesize($tujuan) === 0) {
             return $this->gagal(
-                'browser tidak menghasilkan PNG (kode '.$kode.')',
+                'browser tidak menghasilkan PNG (kode '.$kode.', '
+                .self::PERCOBAAN_RENDER.' percobaan)',
                 $mulai,
             );
         }

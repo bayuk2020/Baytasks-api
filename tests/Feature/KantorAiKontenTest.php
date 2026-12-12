@@ -416,6 +416,56 @@ class KantorAiKontenTest extends TestCase
     }
 
     /**
+     * "Jangan" harus menurunkan kontennya dari `menunggu` ke `draf`.
+     *
+     * Terukur pada approval #197: Bayu menolak, approval jadi `rejected`,
+     * jobnya ditutup — dan konten #27 tetap `menunggu` selamanya. Papan
+     * BayTasks menampilkannya seolah masih menunggu izin yang sudah tidak
+     * ada, dan pencarian desain `draf` tidak pernah melihatnya lagi.
+     */
+    public function test_tolak_mengembalikan_konten_jadi_draf(): void
+    {
+        $publisher = AiEmployee::where('code', 'publisher')->firstOrFail();
+
+        $job = \App\Models\AiJob::create([
+            'employee_id' => $publisher->id,
+            'source' => 'uji',
+            'status' => \App\Models\AiJob::STATUS_WAITING_APPROVAL,
+            'input' => ['pesan' => 'uji'],
+        ]);
+
+        $konten = AiContent::create([
+            'job_id' => $job->id,
+            'employee_id' => $publisher->id,
+            'judul' => 'Uji tolak',
+            'caption' => ['ig' => 'caption uji'],
+            'status' => AiContent::STATUS_MENUNGGU,
+        ]);
+
+        $approval = \App\Models\Approval::create([
+            'job_id' => $job->id,
+            'summary' => 'Terbitkan konten: Uji tolak',
+            'payload' => ['aksi' => 'terbit', 'konten_id' => $konten->id],
+            'status' => \App\Models\Approval::STATUS_PENDING,
+            'expires_at' => now()->addHours(72),
+            'tg_chat_id' => '123',
+        ]);
+
+        $hasil = app(\App\Services\KantorAi\Keputusan::class)
+            ->putuskan($approval, \App\Models\Approval::STATUS_REJECTED, 'telegram');
+
+        $this->assertTrue($hasil['menang'] ?? false);
+
+        $konten->refresh();
+
+        $this->assertSame(AiContent::STATUS_DRAF, $konten->status);
+        $this->assertStringContainsString('tidak disetujui', (string) $konten->alasan);
+        // Caption-nya TIDAK hilang: yang ditolak penerbitannya, bukan isinya.
+        $this->assertSame(['ig' => 'caption uji'], (array) $konten->caption);
+        $this->assertStringContainsString('dikembalikan jadi draf', $hasil['pesan']);
+    }
+
+    /**
      * Dan tanpa PNG, "Terbitkan" tidak menghasilkan paket siap posting
      * (D-072). Keputusannya tetap menang — Bayu memang menekan tombolnya —
      * tapi kontennya kembali `draf` dengan alasan tertulis, karena caption

@@ -365,7 +365,11 @@ return [
             | Kuncinya dibuat di UI n8n (Settings > n8n API), jadi C1.
             */
             'api_base' => env('KANTOR_AI_N8N_API_BASE', 'http://127.0.0.1:5678/api/v1'),
-            'api_key' => env('KANTOR_AI_N8N_API_KEY'),
+            // Dua nama diterima dengan sengaja: `docs/LANGKAH-MANUAL.md`
+            // menyuruh Bayu memakai `N8N_API_KEY`, dan kuncinya sudah
+            // terpasang dengan nama itu. Menyuruhnya menyunting `.env` ulang
+            // hanya untuk kerapian penamaan bukan pertukaran yang adil.
+            'api_key' => env('KANTOR_AI_N8N_API_KEY') ?: env('N8N_API_KEY'),
             'workflow' => [
                 [
                     'id' => env('KANTOR_AI_WF_GERBANG', 'F618leSW7aPdmcRF'),

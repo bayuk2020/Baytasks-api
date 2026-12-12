@@ -89,7 +89,7 @@ class Keputusan
 
         $pesan = $status === Approval::STATUS_APPROVED
             ? $this->jalankan($approval)
-            : 'Oke, tidak dikirim.';
+            : $this->tolak($approval);
 
         $this->tutupJob($approval, $status);
         $this->editTelegram($approval, $pesan);
@@ -115,6 +115,42 @@ class Keputusan
      * terkirim sendiri: Kantor AI tidak punya akses WhatsApp, dan satu klik
      * Bayu di link itu adalah pagar terakhir sebelum pesan benar-benar keluar.
      */
+    /**
+     * Approval yang DITOLAK: kontennya harus ikut turun dari `menunggu`.
+     *
+     * Terukur pada approval #197: Bayu menekan "Jangan", approval jadi
+     * `rejected`, jobnya ditutup — dan `ai_contents` #27 tetap `menunggu`
+     * selamanya. Akibatnya dua: papan BayTasks menampilkannya seolah masih
+     * menunggu izin yang sudah tidak ada, dan `Katalog::desainUntuk` yang
+     * mencari desain `draf` tidak pernah melihatnya lagi, jadi kartunya
+     * tidak bisa dipakai ulang tanpa membayar Designer lagi.
+     *
+     * Dikembalikan ke `draf`, bukan dihapus: HTML dan PNG-nya masih bagus,
+     * yang ditolak adalah penerbitannya.
+     */
+    private function tolak(Approval $approval): string
+    {
+        $p = (array) ($approval->payload ?? []);
+
+        if (($p['aksi'] ?? '') !== 'terbit') {
+            return 'Oke, tidak dikirim.';
+        }
+
+        $konten = AiContent::find((int) ($p['konten_id'] ?? 0));
+
+        if (! $konten || $konten->status !== AiContent::STATUS_MENUNGGU) {
+            return 'Oke, tidak dikirim.';
+        }
+
+        $konten->update([
+            'status' => AiContent::STATUS_DRAF,
+            'alasan' => 'tidak disetujui lewat '.($approval->diputuskanVia() ?? 'approval'),
+        ]);
+
+        return "Oke, tidak diterbitkan.\n\nKonten #".$konten->id
+            .' dikembalikan jadi draf, gambar dan caption-nya tetap ada.';
+    }
+
     private function jalankan(Approval $approval): string
     {
         $p = (array) ($approval->payload ?? []);

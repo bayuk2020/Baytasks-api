@@ -32,25 +32,32 @@ REM dan di cmd, redirect yang gagal membuat perintahnya TIDAK DIJALANKAN SAMA
 REM SEKALI. Jadi selama 22 jam: loop tetap berputar, denyut tetap ditulis,
 REM watchdog tetap melaporkan "OK", tapi tidak satu pun reminder dikirim.
 REM
-REM Dua pengaman dipasang di bawah:
-REM   1. LOG PER HARI. Nama berkasnya berganti tiap tanggal, jadi handle yang
-REM      nyangkut paling lama hanya merusak sisa hari itu, bukan selamanya.
-REM   2. DENYUT HANYA KALAU PHP BENAR-BENAR JALAN. Dulu denyut ditulis tanpa
-REM      syarat, sehingga kegagalan di atas tetap terlihat sehat. Sekarang
-REM      denyut dilewati kalau php tidak bisa dijalankan -- watchdog jadi
-REM      punya kesempatan melaporkan macet.
+REM PENGAMAN LAMA YANG TERNYATA TIDAK CUKUP (2026-12-13)
+REM   1. "LOG PER HARI" tidak pernah berganti hari. Nama berkasnya dihitung
+REM      SEKALI saat loop mulai, lalu dipakai selamanya. Loop yang menyala
+REM      25 Nov masih menulis ke worker_run_20261125.log pada 13 Des -- dan
+REM      berkas itulah yang handle-nya dipegang php yang menggantung.
+REM   2. "DENYUT HANYA KALAU PHP JALAN" juga tidak menahan apa-apa: denyut
+REM      tetap segar tiap menit sementara php tidak pernah lahir (diamati
+REM      36 detik, nol php.exe baru) dan log terakhir tertanggal 26 Nov.
+REM      Watchdog membaca denyut itu dan bilang "OK" selama 16 hari. Semua
+REM      reminder, habit, dan rekap harian mati senyap.
+REM
+REM PERBAIKANNYA: HILANGKAN BERKAS YANG BISA NYANGKUT.
+REM   - Keluaran php tidak lagi di-redirect ke berkas pada jalur normal.
+REM     Tidak ada handle untuk dipegang, jadi tidak ada lagi keadaan "php
+REM     tidak dijalankan karena lognya terkunci". Jejaknya tetap lengkap:
+REM     `baytasks:reminders` menulis sendiri ke storage/logs/laravel-*.log.
+REM   - Denyut ditulis PHP dari dalam command, bukan oleh cmd. Berkas yang
+REM     ditulis php tidak bisa berbohong soal php yang tidak jalan.
+REM   - Kalau php mengembalikan kode bukan 0, BARU satu baris dicatat ke log
+REM     harian. Gagal mencatat di situ pun tidak lagi menghalangi php.
 REM ============================================================================
 
 cd /d C:\laragon\www\Baytasks-api
 
 set "PHP_BIN=C:\laragon\bin\php\php-8.3.30-Win32-vs16-x64\php.exe"
 set "LOCK=C:\laragon\www\Baytasks-api\worker.lock"
-
-REM Tanggal diambil lewat wmic supaya tidak bergantung pada format %DATE%
-REM yang berbeda-beda menurut bahasa Windows.
-for /f "skip=1 tokens=1 delims=." %%t in ('wmic os get LocalDateTime') do if not defined HARI set "HARI=%%t"
-set "HARI=%HARI:~0,8%"
-set "WORKER_LOG=C:\laragon\www\Baytasks-api\worker_run_%HARI%.log"
 
 2>nul (
   >>"%LOCK%" (
@@ -65,17 +72,16 @@ exit /b 0
 :jalan
 :loop
 
-"%PHP_BIN%" artisan baytasks:reminders >> "%WORKER_LOG%" 2>&1
+REM Tanpa redirect: tidak ada berkas yang bisa menyandera php.
+"%PHP_BIN%" artisan baytasks:reminders >nul 2>&1
 
-REM Denyut ditulis SESUDAH php selesai, bukan sebelum. Jadi kalau php
-REM menggantung, berkas ini ikut basi dan watchdog bisa melaporkan "macet" --
-REM bukan mengira workernya hilang lalu menjalankan salinan baru.
-REM
-REM Dan HANYA kalau php benar-benar bisa dijalankan. Kalau redirect di atas
-REM gagal (berkas log dipegang proses lain), cmd mengembalikan errorlevel 1
-REM TANPA menjalankan php -- dulu denyut tetap ditulis di kasus itu, dan
-REM worker yang lumpuh terlihat sehat selama 22 jam.
-if not errorlevel 1 echo %date% %time%>worker_heartbeat.txt
+REM Hanya kegagalan yang dicatat, dan catatannya tidak menghalangi apa pun:
+REM php sudah terlanjur jalan sebelum baris ini.
+if errorlevel 1 echo [%date% %time%] baytasks:reminders keluar dengan kode %errorlevel% >> worker_gagal.log
+
+REM CATATAN: denyut (worker_heartbeat.txt) TIDAK ditulis di sini lagi.
+REM Yang menulisnya sekarang `SendTaskReminders::handle()` sendiri, supaya
+REM denyut berarti "php benar-benar jalan" dan bukan "loop cmd masih hidup".
 
 REM `timeout` butuh console dan gagal saat dijalankan Task Scheduler
 REM (loop jadi berputar tanpa jeda). `ping` bekerja di kedua kondisi.

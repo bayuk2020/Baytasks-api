@@ -26,9 +26,19 @@ exit /b 0
 :jalan
 :loop
 
-"%PHP_BIN%" artisan schedule:run >> scheduler_run.log 2>&1
+REM Tanpa redirect ke berkas: terukur 2026-12-13, scheduler_run.log dipegang
+REM php yang menggantung sejak 25 Nov, dan di cmd redirect yang gagal membuat
+REM perintahnya TIDAK DIJALANKAN SAMA SEKALI. Hasilnya schedule:run tidak
+REM pernah jalan sejak 27 November -- 16 hari tanpa satu pun notifikasi --
+REM sementara denyut di bawah tetap ditulis tiap menit dan watchdog bilang
+REM "OK". Jejak scheduler tetap ada di storage/logs/*.log.
+"%PHP_BIN%" artisan schedule:run >nul 2>&1
 
-echo %date% %time%>scheduler_heartbeat.txt
+if errorlevel 1 echo [%date% %time%] schedule:run keluar dengan kode %errorlevel% >> scheduler_gagal.log
+
+REM CATATAN: denyut (scheduler_heartbeat.txt) TIDAK ditulis di sini lagi.
+REM Yang menulisnya sekarang jadwal `denyut-scheduler` di app/Console/Kernel.php,
+REM jadi berkas itu hanya bisa segar kalau schedule:run benar-benar dieksekusi.
 
 ping -n 61 127.0.0.1 >nul
 

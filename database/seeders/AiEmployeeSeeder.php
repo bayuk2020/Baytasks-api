@@ -490,7 +490,7 @@ class AiEmployeeSeeder extends Seeder
      * menyunting prompt itu sendiri, suntingannya tidak hilang -- tinggal
      * ditempel ulang dari berkas salinan yang path-nya dicetak di bawah.
      */
-    private const VERSI_PROMPT_SEKRETARIS = 4;
+    private const VERSI_PROMPT_SEKRETARIS = 5;
 
     private function perbaikiPromptUsang(): void
     {
@@ -695,7 +695,18 @@ project_code sekaligus. Di bawah 0.7 berarti Bayu akan ditanya balik, jadi
 pakai angka rendah dengan jujur saat pesannya memang kabur. Khusus "ngobrol"
 angka itu tidak dipakai menanyai Bayu: sapaan tidak pernah ditanyakan ulang.
 
-VERSI-PROMPT: 4
+ATURAN JUJUR (berlaku untuk SEMUA karyawan, lama maupun baru):
+Jangan pernah menulis "sudah dicatat", "siap, nanti aku ingatkan", atau kalimat
+sejenis di dalam "balasan". Yang menyimpan baris ke database adalah KODE,
+sesudah jawabanmu dibaca -- bukan kalimatmu. Kalimat yang menjanjikan
+penyimpanan sebelum barisnya ada adalah kebohongan, dan itu sudah pernah
+terjadi: 13 Desember 2026 jam 12.42 bot lama menjawab "Siap Bayu! Nanti 5 menit
+lagi aku ingatkan untuk mandi" padahal tidak ada baris apa pun yang dibuat,
+sehingga tidak ada yang pernah datang. Yang mengabarkan "tersimpan" beserta
+waktu dan id-nya adalah kode, dan kalau penyimpanannya gagal, kode yang
+mengatakan gagal.
+
+VERSI-PROMPT: 5
 PROMPT;
     }
 }

@@ -69,6 +69,136 @@ function Test-PortListening([int]$port) {
     catch { return $false }
 }
 
+# --- Peringatan ke Telegram ---------------------------------------------------
+# Dipakai saat denyut basi. Tokennya dibaca langsung dari .env dan TIDAK PERNAH
+# ditulis ke watchdog_log.txt -- yang dicatat hanya "terkirim" atau "gagal".
+#
+# Kenapa PowerShell yang mengirim, bukan artisan: yang sedang dilaporkan justru
+# keadaan di mana php tidak bisa dijalankan. Penjaga yang butuh php untuk
+# mengabarkan php mati tidak menjaga apa-apa.
+function Get-NilaiEnv([string]$nama) {
+    $envPath = Join-Path $root '.env'
+    if (-not (Test-Path -LiteralPath $envPath)) { return $null }
+    foreach ($baris in (Get-Content -LiteralPath $envPath -ErrorAction SilentlyContinue)) {
+        if ($baris -match "^\s*$([regex]::Escape($nama))\s*=\s*(.*)$") {
+            return $matches[1].Trim().Trim('"').Trim("'")
+        }
+    }
+    return $null
+}
+
+# Satu peringatan per 30 menit per pokok masalah. Tanpa jeda ini, watchdog yang
+# jalan tiap 5 menit akan mengirim 288 pesan sehari dan Bayu akan mematikannya.
+function Kirim-Peringatan([string]$kunci, [string]$pesan) {
+    $penanda = Join-Path $root ("peringatan_{0}.txt" -f $kunci)
+
+    if (Test-Path -LiteralPath $penanda) {
+        $umur = (Get-Date) - (Get-Item -LiteralPath $penanda).LastWriteTime
+        if ($umur.TotalMinutes -lt 30) {
+            Write-Output ("        (peringatan {0} ditahan, baru {1:N0} menit lalu)" -f $kunci, $umur.TotalMinutes)
+            return
+        }
+    }
+
+    $token = Get-NilaiEnv 'KANTOR_AI_TELEGRAM_TOKEN'
+    $chat  = Get-NilaiEnv 'N8N_TELEGRAM_CHAT_ID'
+    if (-not $token) { $token = Get-NilaiEnv 'TELEGRAM_BOT_TOKEN' }
+    if (-not $chat)  { $chat  = Get-NilaiEnv 'TELEGRAM_CHAT_ID' }
+
+    if (-not $token -or -not $chat) {
+        Write-Output "        ! peringatan tidak terkirim: token atau chat id tidak ada di .env"
+        return
+    }
+
+    try {
+        [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
+        Invoke-RestMethod -Method Post -TimeoutSec 20 `
+            -Uri ("https://api.telegram.org/bot{0}/sendMessage" -f $token) `
+            -Body @{ chat_id = $chat; text = $pesan } | Out-Null
+        Set-Content -LiteralPath $penanda -Value (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') -Encoding utf8
+        Write-Output "        -> peringatan terkirim ke Telegram"
+    } catch {
+        Write-Output ("        ! peringatan GAGAL terkirim: {0}" -f $_.Exception.Message)
+    }
+}
+
+# Menghentikan pembungkus yang macet. Dipanggil hanya ketika denyutnya basi,
+# jadi tidak pernah menyentuh proses yang sedang bekerja.
+function Stop-Pembungkus([string]$namaBat) {
+    $mati = 0
+    foreach ($p in (Get-Pembungkus $namaBat)) {
+        try {
+            Stop-Process -Id $p.ProcessId -Force -ErrorAction Stop
+            $mati++
+        } catch { }
+    }
+    return $mati
+}
+
+# Menghentikan php yang menggantung.
+#
+# Kenapa perlu, padahal sudah ada Stop-Pembungkus: Get-Pembungkus mencocokkan
+# CommandLine, dan proses yang dijalankan Task Scheduler sering memulangkan
+# CommandLine KOSONG. Terukur 2026-12-13: dua php.exe menggantung sejak 25
+# November memegang handle log, pembungkusnya tidak terlihat sama sekali oleh
+# watchdog, dan selama 16 hari tidak ada yang bisa membereskannya.
+#
+# Aman karena dua batas: hanya dipanggil saat denyut basi, dan hanya menyentuh
+# php.exe yang lebih tua dari $menit (satu putaran reminder hitungan detik;
+# yang hidup belasan menit sudah pasti menggantung). `artisan serve` beserta
+# anak-anaknya DIKECUALIKAN lewat PID pemilik port 8000 -- membunuhnya berarti
+# mematikan API, dan itu bukan tugas fungsi ini.
+function Stop-PhpMacet([int]$menit = 10) {
+    $semuaPhp = @(Get-CimInstance Win32_Process -Filter "Name='php.exe'" -ErrorAction SilentlyContinue)
+
+    # Yang dikecualikan BUKAN cuma proses yang memegang port 8000.
+    #
+    # `php artisan serve` bekerja berpasangan: prosesnya sendiri melahirkan
+    # `php -S` yang memegang portnya. Terukur 2026-12-13: php 18704 memegang
+    # :8000 dan INDUKNYA php 21728 adalah `artisan serve` itu sendiri, berumur
+    # belasan menit -- persis seperti php yang menggantung. Mengecualikan yang
+    # memegang port saja berarti watchdog membunuh API-nya sendiri tiap kali
+    # denyut basi. Jadi: pemegang port, induknya, dan anak-anaknya.
+    $kecuali = @()
+    try {
+        $kecuali = @(Get-NetTCPConnection -State Listen -LocalPort 8000 -ErrorAction Stop |
+            Select-Object -ExpandProperty OwningProcess -Unique)
+    } catch { }
+
+    # Leluhurnya ditelusuri sampai tiga tingkat, dan lewat proses apa pun --
+    # bukan hanya php. Terukur: rantainya php 21728 (artisan serve) -> cmd
+    # 15788 -> php 18704 (`php -S`, pemegang port). Berhenti satu tingkat saja
+    # berarti `artisan serve` tetap masuk daftar bunuh.
+    foreach ($pid8000 in @($kecuali)) {
+        $kecuali += @($semuaPhp | Where-Object { $_.ParentProcessId -eq $pid8000 } |
+            Select-Object -ExpandProperty ProcessId)
+
+        $naik = $pid8000
+        for ($i = 0; $i -lt 3 -and $naik; $i++) {
+            $p = Get-CimInstance Win32_Process -Filter "ProcessId=$naik" -ErrorAction SilentlyContinue
+            if (-not $p) { break }
+            $naik = $p.ParentProcessId
+            if ($naik) { $kecuali += $naik }
+        }
+    }
+    $kecuali = @($kecuali | Sort-Object -Unique)
+
+    $batas = (Get-Date).AddMinutes(-$menit)
+    $mati = 0
+
+    foreach ($p in $semuaPhp) {
+        if ($kecuali -contains $p.ProcessId) { continue }
+        if (-not $p.CreationDate -or $p.CreationDate -gt $batas) { continue }
+
+        try {
+            Stop-Process -Id $p.ProcessId -Force -ErrorAction Stop
+            $mati++
+        } catch { }
+    }
+
+    return $mati
+}
+
 function Test-ProcessByName([string]$name) {
     return [bool](Get-Process -Name ([System.IO.Path]::GetFileNameWithoutExtension($name)) -ErrorAction SilentlyContinue)
 }
@@ -153,21 +283,36 @@ $components = @(
         Vbs       = 'run_serve_silent.vbs'
         Log       = @('serve_log.txt')
     }
+    # DENYUT = SATU-SATUNYA BUKTI HIDUP untuk worker dan scheduler.
+    #
+    # Dulu `Hidup` berbunyi "ada prosesnya ATAU denyutnya segar", dan itu yang
+    # menyembunyikan kerusakan 16 hari (2026-12-13): loop cmd-nya ada, denyutnya
+    # segar karena cmd sendiri yang menulisnya, tapi php tidak pernah lahir.
+    # Sekarang denyut ditulis PHP dari dalam `baytasks:reminders` dan dari
+    # jadwal `denyut-scheduler`, jadi denyut segar = php benar-benar jalan.
+    #
+    # Ambang 180 dan 240 detik sengaja lebih longgar dari periode aslinya
+    # (30 dan 60 detik): mesin ini sesekali lambat, dan penjaga yang terlalu
+    # galak akan membunuh worker yang sebenarnya sehat.
     @{
         Nama      = 'worker reminder'
-        Hidup     = { (Get-Pembungkus 'run_worker.bat').Count -gt 0 -or (Test-Denyut (Join-Path $root 'worker_heartbeat.txt') 180) }
+        Hidup     = { Test-Denyut (Join-Path $root 'worker_heartbeat.txt') 180 }
         Proses    = { Get-Pembungkus 'run_worker.bat' }
         Denyut    = { Test-Denyut (Join-Path $root 'worker_heartbeat.txt') 180 }
+        Bat       = 'run_worker.bat'
+        Kunci     = 'worker'
         Vbs       = 'run_silent.vbs'
-        Log       = @('worker_run.log', 'worker_log.txt')
+        Log       = @('worker_run.log', 'worker_log.txt', 'worker_gagal.log')
     }
     @{
         Nama      = 'scheduler Laravel'
-        Hidup     = { (Get-Pembungkus 'run_scheduler.bat').Count -gt 0 -or (Test-Denyut (Join-Path $root 'scheduler_heartbeat.txt') 240) }
+        Hidup     = { Test-Denyut (Join-Path $root 'scheduler_heartbeat.txt') 240 }
         Proses    = { Get-Pembungkus 'run_scheduler.bat' }
         Denyut    = { Test-Denyut (Join-Path $root 'scheduler_heartbeat.txt') 240 }
+        Bat       = 'run_scheduler.bat'
+        Kunci     = 'scheduler'
         Vbs       = 'run_scheduler_silent.vbs'
-        Log       = @('scheduler_run.log', 'scheduler_log.txt')
+        Log       = @('scheduler_run.log', 'scheduler_log.txt', 'scheduler_gagal.log')
     }
 )
 
@@ -187,16 +332,52 @@ foreach ($c in $components) {
     }
 
     if (& $c.Hidup) {
-        if (-not (& $c.Denyut)) {
-            Write-Output ("  MACET {0}  (proses ada tapi denyutnya basi - kemungkinan php menggantung, mis. MySQL mati)" -f $c.Nama)
-        } else {
-            Write-Output ("  OK    {0}" -f $c.Nama)
-        }
+        Write-Output ("  OK    {0}" -f $c.Nama)
         continue
     }
 
+    # Denyut basi. Dua kemungkinan, dan dua-duanya ditangani sama:
+    #   - prosesnya memang tidak ada  -> jalankan
+    #   - prosesnya ADA tapi lumpuh   -> hentikan dulu, baru jalankan
+    # Yang kedua inilah kerusakan 16 hari itu. Menjalankan salinan baru tanpa
+    # menghentikan yang lumpuh hanya menumpuk proses (pernah sampai 44).
+    if ($c.Kunci) {
+        $umurDenyut = '(berkas denyut tidak ada)'
+        $fileDenyut = Join-Path $root ("{0}_heartbeat.txt" -f $c.Kunci)
+        if (Test-Path -LiteralPath $fileDenyut) {
+            $umurDenyut = '{0:N0} menit' -f ((Get-Date) - (Get-Item -LiteralPath $fileDenyut).LastWriteTime).TotalMinutes
+        }
+
+        Write-Output ("  BASI  {0}  (denyut terakhir: {1})" -f $c.Nama, $umurDenyut)
+
+        if (-not $Status) {
+            if ($jumlahProses -gt 0) {
+                $mati = Stop-Pembungkus $c.Bat
+                Write-Output ("        -> {0} pembungkus lumpuh dihentikan" -f $mati)
+            }
+
+            $phpMati = Stop-PhpMacet 10
+            if ($phpMati -gt 0) {
+                Write-Output ("        -> {0} php.exe yang menggantung dihentikan" -f $phpMati)
+            }
+
+            Kirim-Peringatan $c.Kunci (
+                "PENJAGA BAYTASKS`n`n" +
+                "$($c.Nama) tidak berdenyut. Denyut terakhir: $umurDenyut.`n" +
+                "Artinya php tidak benar-benar jalan, jadi reminder, habit, dan rekap harian TIDAK terkirim.`n`n" +
+                "Watchdog sedang menjalankannya ulang. Kalau pesan ini datang lagi 30 menit lagi, berarti gagal."
+            )
+        }
+    }
+
     if ($Status) {
-        Write-Output ("  MATI  {0}  (mode -Status, tidak dijalankan)" -f $c.Nama)
+        # Komponen ber-Kunci sudah melaporkan dirinya sebagai BASI di atas;
+        # baris kedua hanya mengulang hal yang sama dengan kata lain.
+        if (-not $c.Kunci) {
+            Write-Output ("  MATI  {0}  (mode -Status, tidak dijalankan)" -f $c.Nama)
+        } else {
+            Write-Output ("        (mode -Status: tidak dihentikan, tidak dijalankan)")
+        }
         continue
     }
 

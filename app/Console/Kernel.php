@@ -34,6 +34,36 @@ class Kernel extends ConsoleKernel
                 return $bawaan;
             }
         };
+
+        /**
+         * DENYUT SCHEDULER — ditulis PHP, bukan cmd, dan DIDAFTARKAN PALING AWAL.
+         *
+         * Kenapa ada: terukur 2026-12-13, `scheduler_heartbeat.txt` berumur
+         * satu menit sementara `scheduler_run.log` terakhir ditulis 27
+         * November. `run_scheduler.bat` menulis denyut TANPA SYARAT sesudah
+         * barisnya memanggil php, jadi ketika redirect ke log gagal (handle-nya
+         * dipegang php yang menggantung sejak 25 November) php TIDAK PERNAH
+         * jalan sementara denyutnya tetap segar. Watchdog membaca denyut itu
+         * dan melaporkan "OK" selama 16 hari, sementara reminder, habit,
+         * Morning Quest Log, Nightly Summary, dan Daily Briefing mati semua.
+         * Denyut yang ditulis dari DALAM php tidak bisa berbohong.
+         *
+         * Kenapa paling awal: jadwal dijalankan menurut urutan pendaftaran,
+         * dan satu putaran yang sama memakai 67 detik karena
+         * `kantor-ai-ceo-putaran`. Kalau denyut didaftarkan terakhir, ia ikut
+         * tertunda selama pekerjaan paling lambat, lalu penjaga mengira
+         * scheduler mati dan membunuh runner yang justru sedang bekerja.
+         */
+        $schedule
+            ->call(function () {
+                @file_put_contents(
+                    base_path('scheduler_heartbeat.txt'),
+                    now()->format('Y-m-d H:i:s')."\n",
+                );
+            })
+            ->name('denyut-scheduler')
+            ->everyMinute();
+
         /**
          * Menjalankan command untuk mengirim reminder tugas dan pulse check.
          * Command ini akan dieksekusi setiap menit oleh scheduler.
@@ -103,13 +133,33 @@ class Kernel extends ConsoleKernel
 
         /**
          * Morning Quest Log (habit + task hari ini) -- setiap hari jam 08:00 WIB.
+         *
+         * `->call()`, BUKAN `->command()`. Ini dua entri terakhir yang masih
+         * memakai proses anak, dan keduanya memang yang paling lama tidak
+         * pernah sampai: panel Setting mencatat Morning Quest Log terakhir
+         * terkirim 25 November dan Nightly Summary juga 25 November.
+         *
+         * Terukur 2026-12-13 jam 13.51: `schedule:run` (php 21728) melahirkan
+         * cmd 15788 yang melahirkan php 18704, lalu seluruh rantai itu
+         * menggantung belasan menit tanpa satu pun query ke MySQL. Pola yang
+         * sama persis membunuh reminder pada 17-18 November. Di mesin ini
+         * CreateProcess memang gagal sporadis -- jadi jangan melahirkan proses
+         * kalau tidak perlu.
          */
         $schedule
-            ->command('baytasks:morning-brief')
+            ->call(function () {
+                try {
+                    app(\Illuminate\Contracts\Console\Kernel::class)->call('baytasks:morning-brief');
+                } catch (\Throwable $e) {
+                    \Illuminate\Support\Facades\Log::channel('stack')->error(
+                        'baytasks:morning-brief gagal: '.$e->getMessage(),
+                    );
+                }
+            })
+            ->name('morning-brief')
             ->dailyAt($jam('notif.morning_brief.time', '08:00'))
             ->timezone('Asia/Jakarta')
-            ->withoutOverlapping()
-            ->appendOutputTo(storage_path('logs/morning_brief.log'));
+            ->withoutOverlapping();
 
         /**
          * KANTOR AI -- menutup pertanyaan tanya-balik Sekretaris yang tidak
@@ -297,11 +347,20 @@ class Kernel extends ConsoleKernel
          * (SendNightlySummary.php) -- bukan `baytasks:nightly-brief`, yang tidak ada.
          */
         $schedule
-            ->command('baytasks:nightly-summary')
+            ->call(function () {
+                try {
+                    app(\Illuminate\Contracts\Console\Kernel::class)->call('baytasks:nightly-summary');
+                } catch (\Throwable $e) {
+                    \Illuminate\Support\Facades\Log::channel('stack')->error(
+                        'baytasks:nightly-summary gagal: '.$e->getMessage(),
+                    );
+                }
+            })
+            ->name('nightly-summary')
             ->dailyAt($jam('notif.nightly_summary.time', '21:00'))
             ->timezone('Asia/Jakarta')
-            ->withoutOverlapping()
-            ->appendOutputTo(storage_path('logs/nightly_summary.log'));
+            ->withoutOverlapping();
+
     }
 
     /**

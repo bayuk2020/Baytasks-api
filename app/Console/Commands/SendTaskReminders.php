@@ -23,6 +23,23 @@ class SendTaskReminders extends Command
     {
         Log::info('[baytasks:reminders] START');
 
+        // DENYUT WORKER — ditulis PHP, bukan cmd.
+        //
+        // `run_worker.bat` dulu menulis denyut sendiri sesudah memanggil php.
+        // Terukur 2026-12-13: denyutnya berumur 1 menit sementara
+        // `worker_run_20261125.log` terakhir ditulis 26 November, dan selama
+        // 36 detik pengamatan TIDAK ADA php.exe baru yang lahir. Jadi loop
+        // cmd-nya hidup, php-nya tidak pernah jalan, dan watchdog membaca
+        // denyut itu lalu melaporkan "OK" selama 16 hari.
+        //
+        // Ditulis di awal handle(): yang dijawab berkas ini cuma satu
+        // pertanyaan — "php benar-benar jalan atau tidak". Kalau php jalan
+        // lalu gagal di tengah, jejaknya ada di log, bukan di denyut.
+        @file_put_contents(
+            base_path('worker_heartbeat.txt'),
+            now()->format('Y-m-d H:i:s')."\n",
+        );
+
         $telegram = new TelegramService();
 
         // =========================================================

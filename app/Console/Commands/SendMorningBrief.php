@@ -2,6 +2,8 @@
 
 namespace App\Console\Commands;
 
+use App\Models\AiReminder;
+use App\Support\WaktuKantorAi;
 use Illuminate\Console\Command;
 use App\Models\AppSetting;
 use App\Models\Board;
@@ -166,6 +168,32 @@ class SendMorningBrief extends Command
             }
         }
         $msg .= "\n━━━━━━━━━━━━━━━━━━━━━━\n\n";
+
+        // Reminder yang berbunyi semalam tapi tidak pernah dijawab (D-074
+        // BAGIAN 3). Tanpa blok ini, pengingat yang menyerah setelah empat kali
+        // hilang tanpa bekas -- padahal yang empat kali diabaikan itulah yang
+        // paling perlu dilihat pagi-pagi.
+        $menggantung = AiReminder::with('task')
+            ->whereIn('status', [AiReminder::STATUS_MENYERAH, AiReminder::STATUS_MENUNGGU])
+            ->where('sudah_diingatkan', '>', 0)
+            ->where('kirim_ke', '>=', WaktuKantorAi::untukDatabase(WaktuKantorAi::sekarang()->subHours(18)))
+            ->orderBy('kirim_ke')
+            ->get();
+
+        if ($menggantung->isNotEmpty()) {
+            $msg .= "\u{23F0} <b>BELUM DIJAWAB SEMALAM</b> (" . $menggantung->count() . ")\n\n";
+
+            foreach ($menggantung as $r) {
+                // Tugasnya bisa sudah dihapus; remindernya tetap dilaporkan,
+                // karena "ada yang diabaikan" lebih penting daripada judulnya.
+                $judul = $r->task->title ?? '(tugasnya sudah tidak ada)';
+                $jam = $r->kirim_ke ? Carbon::parse($r->kirim_ke)->format('H.i') : '--.--';
+                $msg .= '• ' . $this->teks($judul) . ' — ' . $jam
+                    . ' (' . $r->sudah_diingatkan . 'x diingatkan)' . "\n";
+            }
+
+            $msg .= "\n\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\n\n";
+        }
 
         // Blok Target
         $msg .= "🎁 <b>TARGET HARI INI</b>\n\n";

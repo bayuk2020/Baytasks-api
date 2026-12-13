@@ -10,6 +10,8 @@ use App\Services\KantorAi\Penangkap;
 use App\Services\KantorAi\TelegramKantorAi;
 use Illuminate\Foundation\Testing\DatabaseTransactions;
 use Tests\Feature\TelegramPalsu;
+use App\Support\WaktuKantorAi;
+use Illuminate\Support\Facades\Artisan;
 use Tests\TestCase;
 
 /**
@@ -410,5 +412,78 @@ class KantorAiReminderTest extends TestCase
             Task::find($r->task_id)->completed_at,
             'Tombol dari pesan yang sudah dijawab tidak boleh menyelesaikan tugas yang sengaja dibuka lagi.',
         );
+    }
+
+    public function test_reminder_yang_menyerah_muncul_di_rekap_pagi(): void
+    {
+        $r = $this->buat(['title' => 'Mandi penanda rekap pagi']);
+        $r->update([
+            'status' => AiReminder::STATUS_MENYERAH,
+            'sudah_diingatkan' => AiReminder::MAKS_INGAT,
+            'kirim_ke' => WaktuKantorAi::untukDatabase(WaktuKantorAi::sekarang()->subHours(3)),
+        ]);
+
+        $keluaran = $this->jalankanRekap();
+
+        $this->assertStringContainsString(
+            'Mandi penanda rekap pagi',
+            $this->blokBelumDijawab($keluaran),
+            'Pengingat yang menyerah tanpa dijawab HARUS muncul di rekap pagi -- itu satu-satunya '
+            .'kesempatan berikutnya untuk melihatnya.',
+        );
+        $this->assertStringContainsString('BELUM DIJAWAB SEMALAM', $keluaran);
+    }
+
+    public function test_reminder_yang_sudah_dijawab_tidak_mengotori_rekap_pagi(): void
+    {
+        $r = $this->buat(['title' => 'Mandi yang sudah dijawab']);
+        $r->update([
+            'status' => AiReminder::STATUS_SELESAI,
+            'sudah_diingatkan' => 2,
+            'kirim_ke' => WaktuKantorAi::untukDatabase(WaktuKantorAi::sekarang()->subHours(3)),
+        ]);
+
+        // Diperiksa HANYA di blok "belum dijawab", bukan di seluruh rekap:
+        // tugasnya sendiri memang muncul di daftar tugas hari ini, dan itu
+        // benar. Yang salah kalau ia ikut muncul sebagai pengingat terabaikan.
+        $this->assertStringNotContainsString(
+            'Mandi yang sudah dijawab',
+            $this->blokBelumDijawab($this->jalankanRekap()),
+            'Rekap pagi yang mengulang pengingat yang sudah dijawab akan diabaikan dalam seminggu.',
+        );
+    }
+
+    /** Potong rekap pagi, ambil blok "BELUM DIJAWAB SEMALAM" saja. */
+    private function blokBelumDijawab(string $rekap): string
+    {
+        $mulai = mb_strpos($rekap, 'BELUM DIJAWAB SEMALAM');
+
+        if ($mulai === false) {
+            return '';
+        }
+
+        $sisa = mb_substr($rekap, $mulai);
+        $akhir = mb_strpos($sisa, 'TARGET HARI INI');
+
+        return $akhir === false ? $sisa : mb_substr($sisa, 0, $akhir);
+    }
+
+    /**
+     * Rekap pagi dijalankan kering; yang diperiksa isi pesannya, bukan kirimannya.
+     *
+     * Artisan::call, BUKAN $this->artisan(): yang kedua menulis ke buffer
+     * miliknya sendiri, jadi Artisan::output() mengembalikan string kosong dan
+     * setiap assertStringNotContainsString lolos tanpa memeriksa apa pun --
+     * tes hijau yang tidak membuktikan apa-apa.
+     */
+    private function jalankanRekap(): string
+    {
+        $kode = Artisan::call('baytasks:morning-brief', ['--dry-run' => true]);
+        $keluaran = Artisan::output();
+
+        $this->assertSame(0, $kode, 'Rekap pagi gagal dijalankan.');
+        $this->assertNotSame('', trim($keluaran), 'Rekap pagi tidak mengeluarkan satu baris pun.');
+
+        return $keluaran;
     }
 }

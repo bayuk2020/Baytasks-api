@@ -21,6 +21,59 @@ class SendTaskReminders extends Command
 
     public function handle()
     {
+        // KUNCI SATU-INSTANCE, DENGAN KEDALUWARSA.
+        //
+        // Sebelumnya kunci ini dipegang cmd lewat handle ke worker.lock, dan
+        // handle tidak pernah kedaluwarsa. Terukur 2026-12-13: satu loop dari
+        // 25 November memegang worker.lock sambil tidak pernah menjalankan
+        // php, dan SETIAP salinan baru yang dijalankan watchdog langsung
+        // keluar dengan "Instance worker lain masih jalan" -- tercatat 13.51,
+        // 13.55, 13.56. Jadi kuncinya sendiri yang membuat perbaikan tidak
+        // bisa masuk.
+        //
+        // Kunci cache punya umur: pemegang yang mati melepaskannya sendiri
+        // dalam 110 detik, sedikit di bawah dua putaran worker (~30 detik),
+        // jadi dua loop yang kebetulan hidup bersamaan tetap tidak akan
+        // mengirim reminder yang sama dua kali.
+        $kunci = Cache::lock('baytasks:reminders', 110);
+
+        if (! $kunci->get()) {
+            Log::info('[baytasks:reminders] SKIP: instance lain masih memegang kunci');
+
+            return 0;
+        }
+
+        try {
+            return $this->jalankan();
+        } finally {
+            $kunci->release();
+        }
+    }
+
+    /**
+     * Satu baris ke log harian worker, ditulis PHP.
+     *
+     * Berkas ini dulu diisi oleh redirect cmd (`>> worker_run_YYYYMMDD.log`),
+     * dan justru itu yang mencekik worker selama 16 hari: handle-nya dipegang
+     * php yang menggantung, redirect gagal, dan di cmd perintah yang
+     * redirect-nya gagal TIDAK DIJALANKAN SAMA SEKALI.
+     *
+     * Ditulis PHP, masalah itu tidak bisa terulang: berkasnya dibuka dan
+     * ditutup di tiap panggilan, nama berkasnya dihitung ulang tiap kali
+     * (jadi benar-benar berganti saat lewat tengah malam), dan kalau
+     * penulisannya gagal pun pekerjaannya tetap jalan.
+     */
+    private function catatHarian(string $baris): void
+    {
+        @file_put_contents(
+            base_path('worker_run_'.now()->format('Ymd').'.log'),
+            '['.now()->format('Y-m-d H:i:s').'] '.$baris."\n",
+            FILE_APPEND,
+        );
+    }
+
+    private function jalankan()
+    {
         Log::info('[baytasks:reminders] START');
 
         // DENYUT WORKER — ditulis PHP, bukan cmd.
@@ -160,6 +213,7 @@ class SendTaskReminders extends Command
             : collect();
 
         Log::info('[baytasks:reminders] Task candidates dengan due_at & belum reminded: ' . $tasks->count());
+        $this->catatHarian('putaran jalan, kandidat task ber-due_at: '.$tasks->count());
 
         foreach ($tasks as $task) {
             $due = strtotime($task->due_at);
@@ -219,9 +273,34 @@ class SendTaskReminders extends Command
                 ]
             ];
 
-            $telegram->sendMessage($chatId, $message, [
-                'reply_markup' => json_encode($replyMarkup)
-            ]);
+            // Jawaban Telegram DIBACA, bukan dibuang.
+            //
+            // Sebelumnya hasil sendMessage() tidak pernah dilihat, jadi
+            // "terkirim" hanya asumsi: token salah, chat_id salah, atau bot
+            // diblokir sama-sama terlihat sukses dari sisi kita. Sekarang
+            // message_id-nya dicatat, dan kegagalan dicatat sebagai error.
+            $jawaban = json_decode((string) $telegram->sendMessage($chatId, $message, [
+                'reply_markup' => json_encode($replyMarkup),
+            ]), true);
+
+            if (($jawaban['ok'] ?? false) === true) {
+                $this->catatHarian(sprintf(
+                    'reminder task #%d "%s" TERKIRIM, message_id %s',
+                    $task->id,
+                    $task->title,
+                    $jawaban['result']['message_id'] ?? '?',
+                ));
+            } else {
+                $this->catatHarian(sprintf(
+                    'reminder task #%d GAGAL: %s',
+                    $task->id,
+                    $jawaban['description'] ?? 'tidak ada jawaban dari Telegram',
+                ));
+                Log::error('[baytasks:reminders] Kirim reminder gagal.', [
+                    'task' => $task->id,
+                    'jawaban' => $jawaban,
+                ]);
+            }
 
             // Jejak waktu untuk panel status di halaman Setting.
             AppSetting::catatStatus('status.task_reminders.last_sent_at');

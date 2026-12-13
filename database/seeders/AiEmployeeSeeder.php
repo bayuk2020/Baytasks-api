@@ -54,6 +54,7 @@ class AiEmployeeSeeder extends Seeder
                     'create_idea',
                     'kirim_wa',
                     'serah_terima',
+                    'catat_keuangan',
                 ],
                 // Sekretaris hanya menulis ke BayTasks. Tidak ada aksi keluar
                 // (posting, kirim pesan), jadi tidak butuh approval (D-012).
@@ -369,7 +370,11 @@ class AiEmployeeSeeder extends Seeder
     private function perbaikiAlat(): void
     {
         $wajib = [
-            'sekretaris' => ['create_task', 'create_reminder', 'create_idea', 'kirim_wa', 'serah_terima'],
+            'sekretaris' => [
+                'create_task', 'create_reminder', 'create_idea', 'kirim_wa', 'serah_terima',
+                // D-073 BAGIAN 2: keuangan lewat eksekutor AI lama.
+                'catat_keuangan',
+            ],
         ];
 
         foreach ($wajib as $code => $alat) {
@@ -490,7 +495,7 @@ class AiEmployeeSeeder extends Seeder
      * menyunting prompt itu sendiri, suntingannya tidak hilang -- tinggal
      * ditempel ulang dari berkas salinan yang path-nya dicetak di bawah.
      */
-    private const VERSI_PROMPT_SEKRETARIS = 5;
+    private const VERSI_PROMPT_SEKRETARIS = 6;
 
     private function perbaikiPromptUsang(): void
     {
@@ -594,13 +599,16 @@ keluaranmu. Kalau pesannya memuat itu, ringkas tanpa angkanya.
 
 Keluarkan HANYA JSON dengan bentuk ini:
 {
-  "type": "tugas | reminder | ide | wa | ngobrol | ambigu",
+  "type": "tugas | reminder | ide | wa | keuangan | ngobrol | ambigu",
   "title": "judul singkat",
   "balasan": "hanya untuk type ngobrol, maks 500 karakter, selain itu \"\"",
   "due_at": "YYYY-MM-DD atau YYYY-MM-DDTHH:MM atau \"\"",
   "recurrence": "daily | weekly:MON | \"\"",
   "project_code": "P1..P9 | UNIMUS | BISNIS | PRIBADI | \"\"",
   "kontak": "alias kontak, hanya untuk type wa, selain itu \"\"",
+  "ranah": "kerjaan | pribadi | tidak_yakin",
+  "jumlah": 0,
+  "arah": "keluar | masuk",
   "confidence": 0.0
 }
 
@@ -609,6 +617,12 @@ ARTI type:
 - reminder = notifikasi pada jam tertentu: rapat, bayar, bawa barang.
 - ide      = gagasan yang belum jadi pekerjaan. Pesan berawalan "ide:" selalu ini.
 - wa       = Bayu ingin mengirim WhatsApp ke seseorang. Isi "kontak".
+- keuangan = Bayu menyebut uang yang SUDAH berpindah: belanja, bayar, terima
+             uang. Isi "jumlah" (angka rupiah penuh: "50rb" -> 50000, "1,5jt"
+             -> 1500000) dan "arah" ("keluar" untuk pengeluaran, "masuk" untuk
+             pemasukan). "title" diisi barang atau jasanya apa adanya, mis.
+             "Beli bensin". Rencana belanja yang BELUM terjadi ("besok beli
+             bensin") bukan keuangan, itu tugas atau reminder.
 - ngobrol  = sapaan ("halo", "pagi"), perintah Telegram ("/start", "/help"),
              terima kasih, pertanyaan tentang dirimu, atau basa-basi. TIDAK ADA
              yang disimpan ke BayTasks. Isi "balasan", set confidence 1.0, dan
@@ -695,6 +709,16 @@ project_code sekaligus. Di bawah 0.7 berarti Bayu akan ditanya balik, jadi
 pakai angka rendah dengan jujur saat pesannya memang kabur. Khusus "ngobrol"
 angka itu tidak dipakai menanyai Bayu: sapaan tidak pernah ditanyakan ulang.
 
+RANAH (hanya untuk type tugas dan reminder; selain itu "tidak_yakin"):
+- "kerjaan" = pekerjaan: klien, order, produksi, kampus, project, uang masuk
+  dari pekerjaan. Masuk papan Kerjaan.
+- "pribadi" = urusan diri sendiri dan keluarga: mandi, olahraga, obat, bayar
+  tagihan rumah, jemput anak. Masuk papan Personal.
+- "tidak_yakin" = benar-benar bisa dua-duanya. Bayu akan ditanya satu tombol,
+  dan tugasnya baru disimpan sesudah ia memilih.
+Jangan memilih sembarangan supaya terlihat yakin. Tugas yang nyasar ke papan
+yang salah tidak pernah dilihat lagi; satu tombol jauh lebih murah.
+
 ATURAN JUJUR (berlaku untuk SEMUA karyawan, lama maupun baru):
 Jangan pernah menulis "sudah dicatat", "siap, nanti aku ingatkan", atau kalimat
 sejenis di dalam "balasan". Yang menyimpan baris ke database adalah KODE,
@@ -706,7 +730,7 @@ sehingga tidak ada yang pernah datang. Yang mengabarkan "tersimpan" beserta
 waktu dan id-nya adalah kode, dan kalau penyimpanannya gagal, kode yang
 mengatakan gagal.
 
-VERSI-PROMPT: 5
+VERSI-PROMPT: 6
 PROMPT;
     }
 }

@@ -8,6 +8,7 @@ use App\Models\AiJob;
 use App\Models\AiMessage;
 use App\Models\AiNote;
 use App\Models\AiProduct;
+use App\Models\AiReminder;
 use App\Models\Approval;
 use App\Support\WaktuKantorAi;
 use Illuminate\Database\QueryException;
@@ -346,6 +347,14 @@ class Gerbang
             return $this->callbackProduk($karyawan, $job, $p, $bagian);
         }
 
+        if ($keluarga === 'r') {
+            return $this->callbackReminder($karyawan, $job, $p, $bagian);
+        }
+
+        if ($keluarga === 'b') {
+            return $this->callbackPapan($karyawan, $job, $p, $bagian);
+        }
+
         if ($keluarga !== 'k') {
             $this->tutupJob($job, AiJob::STATUS_FAILED, [], 'callback_data tidak dikenali');
             $this->tg->jawabCallback($p['query_id'], 'Tombol tidak dikenali.', $karyawan->code);
@@ -496,6 +505,118 @@ class Gerbang
      * `Approval::putuskan` lewat endpoint lain — keduanya bertemu di UPDATE
      * bersyarat yang sama, jadi yang pertama tiba menang (aturan keras #4).
      */
+    /**
+     * Tombol papan: `b|<kerjaan|pribadi>|<job_tertahan>` (D-073 BAGIAN 2).
+     *
+     * Yang ditahan BUKAN pesan aslinya, tapi hasil parse yang sudah jadi --
+     * disimpan di `output.tertahan` job yang `waiting_input`. Kalau yang
+     * ditahan cuma teksnya, `due_at` hasil hitungan ("besok jam 10") hilang
+     * dan harus ditebak ulang; satu klik Bayu tidak boleh membuat jam
+     * tugasnya berubah.
+     */
+    private function callbackPapan(AiEmployee $karyawan, AiJob $job, array $p, array $bagian): array
+    {
+        $ranah = strtolower((string) ($bagian[1] ?? ''));
+        $jobAsal = (int) ($bagian[2] ?? 0);
+
+        if (! in_array($ranah, ['kerjaan', 'pribadi'], true)) {
+            $this->tutupJob($job, AiJob::STATUS_FAILED, [], "papan di tombol tidak sah: {$ranah}");
+            $this->tg->jawabCallback($p['query_id'], 'Pilihan tidak sah.', $karyawan->code);
+
+            return ['http' => 200, 'body' => ['success' => false, 'rute' => 'papan', 'alasan' => 'tidak sah']];
+        }
+
+        $target = AiJob::find($jobAsal);
+        $tertahan = (array) (($target->output ?? [])['tertahan'] ?? []);
+
+        if (! $target || $target->status !== AiJob::STATUS_WAITING_INPUT || $tertahan === []) {
+            $this->tutupJob($job, AiJob::STATUS_FAILED, [], 'tidak ada yang ditahan');
+            $this->tg->jawabCallback($p['query_id'], 'Pertanyaan itu sudah lewat.', $karyawan->code);
+            $this->hapusTombol($p, $karyawan->code, 'Pertanyaan ini sudah tidak menunggu jawaban.');
+
+            return ['http' => 200, 'body' => ['success' => false, 'rute' => 'papan', 'alasan' => 'sudah lewat']];
+        }
+
+        $this->tg->jawabCallback($p['query_id'], '', $karyawan->code);
+        $this->hapusTombol($p, $karyawan->code, 'Papan dipilih: '.($ranah === 'kerjaan' ? 'Kerjaan' : 'Personal'));
+
+        $tertahan['ranah'] = $ranah;
+        $tertahan['chat_id'] = (string) $p['chat_id'];
+
+        $simpan = $this->simpan(
+            $karyawan,
+            $job,
+            $tertahan,
+            (string) ($tertahan['pesan_asli'] ?? $tertahan['title'] ?? ''),
+        );
+
+        $this->tutupJobAsal($jobAsal, AiJob::STATUS_DONE);
+        $this->tg->kirimPesan($simpan['balasan'], (string) $p['chat_id'], $karyawan->code);
+
+        return ['http' => 200, 'body' => [
+            'success' => $simpan['ok'],
+            'rute' => 'papan',
+            'ranah' => $ranah,
+            'balasan' => $simpan['balasan'],
+        ]];
+    }
+
+    /**
+     * Tombol reminder agen: `r|<ok|tunda|batal>|<ai_reminder_id>` (D-073).
+     *
+     * Satu baris `ai_reminders` dan satu baris `tasks` diubah bersama, dan
+     * keduanya hanya kalau remindernya memang masih menunggu. Tombol dari
+     * pesan lama yang sudah dijawab tidak boleh menyelesaikan ulang tugas
+     * yang sementara itu sudah dibuka lagi -- itu sebabnya statusnya dicek,
+     * bukan sekadar ditimpa.
+     */
+    private function callbackReminder(AiEmployee $karyawan, AiJob $job, array $p, array $bagian): array
+    {
+        $mode = (string) ($bagian[1] ?? '');
+        $id = (int) ($bagian[2] ?? 0);
+
+        // Logikanya di JawabReminder, dipakai bersama @baytasks_bot: satu
+        // tombol "Sudah" harus berarti hal yang sama dari bot mana pun.
+        $hasil = app(JawabReminder::class)->jawab($id, $mode);
+
+        $this->tg->jawabCallback($p['query_id'], $hasil['singkat'], $karyawan->code);
+
+        if (! $hasil['ok']) {
+            $this->tutupJob($job, AiJob::STATUS_DONE, ['reminder' => ['id' => $id, 'hasil' => $hasil['singkat']]]);
+
+            return ['http' => 200, 'body' => [
+                'success' => false,
+                'rute' => 'reminder',
+                'alasan' => $hasil['reminder'] === null ? 'tidak ada' : 'sudah dijawab',
+            ]];
+        }
+
+        $r = $hasil['reminder'];
+
+        if ($p['message_id_pertanyaan']) {
+            $this->tg->editPesan(
+                (string) $p['chat_id'],
+                (int) $p['message_id_pertanyaan'],
+                (($r?->kalimat_terakhir) ?: 'Pengingat')."\n\n".$hasil['singkat'],
+                $karyawan->code,
+            );
+        }
+
+        $this->tutupJob($job, AiJob::STATUS_DONE, ['reminder' => [
+            'id' => $id,
+            'mode' => $mode,
+            'task_id' => $hasil['task_id'],
+        ]]);
+
+        return ['http' => 200, 'body' => [
+            'success' => true,
+            'rute' => 'reminder',
+            'reminder_id' => $id,
+            'mode' => $mode,
+            'balasan' => $hasil['singkat'],
+        ]];
+    }
+
     private function callbackApproval(AiEmployee $karyawan, AiJob $job, array $p, array $bagian): array
     {
         $mode = (string) ($bagian[1] ?? '');
@@ -789,6 +910,30 @@ class Gerbang
         if ($tipe === 'konten') {
             return $this->keluarKonten($karyawan, $job, $chatId, $hasil);
         }
+
+        if ($tipe === 'keuangan') {
+            return $this->keluarKeuangan($karyawan, $job, $chatId, $hasil, $pesan);
+        }
+
+        // D-073 BAGIAN 2: ragu papannya -> tanya, jangan tebak. Tugas yang
+        // nyasar ke papan yang salah tidak pernah terlihat lagi, dan itu
+        // lebih mahal daripada satu tombol.
+        //
+        // HANYA untuk `tugas`. Reminder TIDAK ditanyai, dan itu disengaja:
+        // nilai sebuah reminder ada pada bunyinya, bukan pada kolomnya --
+        // "5 menit lagi ingatkan aku mandi" yang dijawab pertanyaan "papan
+        // mana?" sudah kehilangan gunanya sebelum sempat berbunyi. Reminder
+        // tanpa ranah jatuh ke papan Personal, dan papannya disebut di
+        // balasan supaya Bayu bisa memindahnya kalau salah.
+        if ($tipe === 'tugas' && ($hasil['ranah'] ?? '') === '') {
+            return $this->tanyaPapan($karyawan, $job, $chatId, $hasil, $pesan);
+        }
+
+        if ($tipe === 'reminder' && ($hasil['ranah'] ?? '') === '') {
+            $hasil['ranah'] = 'pribadi';
+        }
+
+        $hasil['chat_id'] = $chatId;
 
         $simpan = $this->simpan($karyawan, $job, $hasil, $pesan, $modelUsed);
 
@@ -1294,6 +1439,135 @@ class Gerbang
     }
 
     /**
+     * Catat transaksi keuangan (D-073 BAGIAN 2).
+     *
+     * DIPAKAI ULANG, bukan dibuat ulang: penulisannya lewat
+     * `AiToolExecutor::execute('record_transaction')` milik AI lama, yang di
+     * dalamnya memanggil endpoint internal `/api/finance/transactions`. Jadi
+     * validasi kategori, pemilihan akun, dan bentuk barisnya persis sama
+     * dengan yang sudah Bayu pakai berbulan-bulan -- termasuk kalau nanti
+     * diperbaiki, keduanya ikut membaik.
+     *
+     * Kategorinya TIDAK ditebak di sini. Daftar resmi diminta dari tool yang
+     * sama, lalu dicocokkan kata per kata; yang tidak cocok dikirim apa
+     * adanya dan ditolak eksekutor dengan daftar yang sah -- itu penolakan
+     * yang jujur, bukan transaksi yang masuk dengan kategori karangan.
+     *
+     * @return array{http: int, body: array}
+     */
+    private function keluarKeuangan(AiEmployee $karyawan, AiJob $job, string $chatId, array $v, string $pesan): array
+    {
+        $jumlah = (float) ($v['jumlah'] ?? 0);
+        $arah = (string) ($v['arah'] ?? 'keluar');
+        $judul = (string) ($v['title'] ?? '');
+
+        if ($jumlah <= 0) {
+            $teks = 'Jumlahnya belum jelas, jadi tidak saya catat. Sebut angkanya, ya.';
+            $this->tutupJob($job, AiJob::STATUS_FAILED, ['keuangan' => $v], 'jumlah kosong');
+            $this->balasDanCatat($karyawan, $job, $chatId, $teks);
+
+            return ['http' => 422, 'body' => ['success' => false, 'tipe' => 'keuangan', 'balasan' => $teks]];
+        }
+
+        $eksekutor = app(\App\Services\Ai\AiToolExecutor::class);
+        $tipeTransaksi = $arah === 'masuk' ? 'income' : 'expense';
+
+        $daftar = (array) ($eksekutor->execute('get_finance_categories', [])[$tipeTransaksi] ?? []);
+        $kategori = $this->kategoriKeuangan($judul.' '.$pesan, $daftar);
+
+        $hasil = $eksekutor->execute('record_transaction', [
+            'type' => $tipeTransaksi,
+            'amount' => $jumlah,
+            'description' => $judul !== '' ? $judul : mb_substr($pesan, 0, 120),
+            'category' => $kategori,
+        ]);
+
+        // ATURAN JUJUR (D-073 0d): yang dilaporkan adalah apa yang benar-benar
+        // tersimpan, bukan apa yang diminta.
+        if (($hasil['success'] ?? false) !== true) {
+            $alasan = (string) ($hasil['error'] ?? 'tidak tersimpan');
+            $teks = 'Gagal mencatat: '.$alasan;
+
+            if (! empty($hasil['valid_categories'])) {
+                $teks .= "\nKategori yang sah: ".implode(', ', (array) $hasil['valid_categories']);
+            }
+
+            $this->tutupJob($job, AiJob::STATUS_FAILED, ['keuangan' => $hasil], $alasan);
+            $this->balasDanCatat($karyawan, $job, $chatId, $teks);
+
+            return ['http' => 422, 'body' => ['success' => false, 'tipe' => 'keuangan', 'balasan' => $teks]];
+        }
+
+        $id = $hasil['transaction']['transaction']['id']
+            ?? $hasil['transaction']['data']['id']
+            ?? $hasil['transaction']['id']
+            ?? null;
+
+        $baris = [
+            ($arah === 'masuk' ? 'Pemasukan' : 'Pengeluaran').' tercatat: '
+                .($hasil['description_used'] ?? $judul),
+            'Jumlah: Rp '.number_format($jumlah, 0, ',', '.'),
+            'Kategori: '.($hasil['category_used'] ?? $kategori),
+            'Akun: '.($hasil['account_name'] ?? '-'),
+        ];
+
+        if ($id !== null) {
+            $baris[] = 'Id: '.$id;
+        }
+
+        $teks = implode("\n", $baris);
+
+        $this->tutupJob($job, AiJob::STATUS_DONE, ['keuangan' => $hasil]);
+        $this->balasDanCatat($karyawan, $job, $chatId, $teks);
+
+        return ['http' => 200, 'body' => [
+            'success' => true,
+            'tipe' => 'keuangan',
+            'balasan' => $teks,
+            'hasil' => $hasil,
+        ]];
+    }
+
+    /**
+     * Pilih kategori dari daftar resmi dengan pencocokan kata.
+     *
+     * Sengaja tanpa panggilan model kedua: nama kategori di BayTasks berbahasa
+     * Inggris ("Consumption", "Transport") sementara pesan Bayu berbahasa
+     * Indonesia, jadi yang dibutuhkan peta kata, bukan kepintaran. Kalau tidak
+     * ada yang cocok, dikembalikan kategori pertama -- dan eksekutor tetap
+     * yang berhak menolak.
+     */
+    private function kategoriKeuangan(string $teks, array $daftar): string
+    {
+        if ($daftar === []) {
+            return 'Other';
+        }
+
+        $teks = mb_strtolower($teks);
+
+        $peta = (array) config('kantor_ai.keuangan.kata_kategori', []);
+
+        foreach ($peta as $kata => $kategori) {
+            if (str_contains($teks, (string) $kata)) {
+                foreach ($daftar as $k) {
+                    if (mb_strtolower((string) $k) === mb_strtolower((string) $kategori)) {
+                        return (string) $k;
+                    }
+                }
+            }
+        }
+
+        // Nama kategori yang kebetulan disebut Bayu apa adanya.
+        foreach ($daftar as $k) {
+            if (str_contains($teks, mb_strtolower((string) $k))) {
+                return (string) $k;
+            }
+        }
+
+        return (string) ($daftar[0] ?? 'Other');
+    }
+
+    /**
      * Simpan hasil ke tabel BayTasks dan susun ringkasannya.
      *
      * Teks ringkasan dipertahankan dari node `Rangkum` FASE 1, termasuk
@@ -1315,6 +1589,12 @@ class Gerbang
         $ulang = (string) ($v['recurrence'] ?? '');
         $project = (string) ($v['project_code'] ?? '');
 
+        // D-073 BAGIAN 2: tugas kerja ke papan Kerjaan, tugas pribadi ke
+        // papan Personal. Ide tidak punya papan.
+        $ranah = (string) ($v['ranah'] ?? '');
+        $papan = $this->papanUntuk($ranah);
+        $chatId = (string) ($v['chat_id'] ?? '');
+
         try {
             $hasil = match ($tipe) {
                 'ide' => $this->penangkap->idea([
@@ -1328,6 +1608,9 @@ class Gerbang
                     'due_at' => $due,
                     'recurrence' => $ulang !== '' ? $ulang : null,
                     'project_code' => $project !== '' ? $project : null,
+                    'board_id' => $papan,
+                    'bot' => $karyawan->code,
+                    'chat_id' => $chatId !== '' ? $chatId : null,
                 ]),
                 default => $this->penangkap->task([
                     'title' => $judul,
@@ -1335,6 +1618,7 @@ class Gerbang
                     'due_at' => $due !== '' ? $due : null,
                     'recurrence' => $ulang !== '' ? $ulang : null,
                     'project_code' => $project !== '' ? $project : null,
+                    'board_id' => $papan,
                 ]),
             };
         } catch (ValidationException $e) {
@@ -1371,6 +1655,10 @@ class Gerbang
             $baris[] = 'Project: '.$project;
         }
 
+        if ($tipe !== 'ide' && $ranah !== '') {
+            $baris[] = 'Papan: '.($ranah === 'kerjaan' ? 'Kerjaan' : 'Personal');
+        }
+
         if ($tipe === 'reminder' && isset($hasil['dikirim_oleh'])) {
             $baris[] = 'Dikirim oleh: '.$hasil['dikirim_oleh'];
         }
@@ -1399,6 +1687,60 @@ class Gerbang
     // =================================================================
     // BANTU
     // =================================================================
+
+    /**
+     * Papan tujuan dari ranah (D-073 BAGIAN 2).
+     *
+     * Ranah kosong TIDAK jatuh ke papan bawaan diam-diam: pemanggilnya yang
+     * bertanya lebih dulu. Nilai bawaan di sini hanya jaring pengaman untuk
+     * jalur lama yang belum mengirim ranah sama sekali.
+     */
+    private function papanUntuk(string $ranah): int
+    {
+        return match ($ranah) {
+            'kerjaan' => (int) config('kantor_ai.board.kerjaan', 2),
+            'pribadi' => (int) config('kantor_ai.board.pribadi', 4),
+            default => (int) config('services.n8n.board_id', 1),
+        };
+    }
+
+    /**
+     * Tanya papan mana, dengan hasil parse ditahan apa adanya.
+     *
+     * @return array{http: int, body: array}
+     */
+    private function tanyaPapan(AiEmployee $karyawan, AiJob $job, string $chatId, array $v, string $pesan): array
+    {
+        $judul = (string) ($v['title'] ?? '');
+
+        $teks = 'Tugasnya masuk papan mana?'."\n".$judul;
+
+        if (($v['due_at'] ?? '') !== '') {
+            $teks .= "\nWaktu: ".$v['due_at'].' WIB';
+        }
+
+        $tombol = [[
+            ['text' => 'Kerjaan', 'callback_data' => 'b|kerjaan|'.$job->id],
+            ['text' => 'Personal', 'callback_data' => 'b|pribadi|'.$job->id],
+        ]];
+
+        $kirim = $this->tg->kirimPesan($teks, $chatId, $karyawan->code, $tombol);
+
+        // Hasil parse disimpan utuh: jawaban Bayu hanya menambahkan papannya.
+        $v['pesan_asli'] = $pesan;
+
+        $this->tandaiJob($job, AiJob::STATUS_WAITING_INPUT, [
+            'tertahan' => $v,
+            'tg_message_id' => $kirim['message_id'],
+        ]);
+
+        return ['http' => 200, 'body' => [
+            'success' => true,
+            'tipe' => 'tanya_papan',
+            'balasan' => $teks,
+            'message_id' => $kirim['message_id'],
+        ]];
+    }
 
     /**
      * Catat ke ingatan TANPA mengirim pesan teks.

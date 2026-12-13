@@ -268,7 +268,7 @@ class TelegramKantorAi
         if ($token === '' || ($chatId !== null && $chatId === '')) {
             // Gagal tertutup dan BERSUARA: pesan yang hilang tanpa jejak
             // adalah cara paling rapi untuk tidak pernah tahu ada yang rusak.
-            Log::warning('[KantorAi] Telegram tidak dipanggil: token atau chat_id kosong.', [
+            Log::error('[KantorAi] Telegram tidak dipanggil: token atau chat_id kosong.', [
                 'metode' => $metode,
                 'kode' => $kode,
             ]);
@@ -292,7 +292,14 @@ class TelegramKantorAi
         curl_close($ch);
 
         if ($http !== 200) {
-            Log::warning('[KantorAi] Telegram menolak panggilan.', [
+            // Log::ERROR, bukan warning, dan itu disengaja: `.env` mesin ini
+            // memakai LOG_LEVEL=error, jadi seluruh Log::warning dan Log::info
+            // dibuang tanpa jejak. Terukur 13 Des 2026: reminder #34 gagal
+            // terkirim dua kali dengan `http: 0`, dan pesan curl-nya -- satu-
+            // satunya keterangan yang berguna -- hilang karena ditulis sebagai
+            // warning. Pesan yang tidak pernah berangkat adalah kegagalan,
+            // bukan peringatan.
+            Log::error('[KantorAi] Telegram menolak panggilan.', [
                 'metode' => $metode,
                 'http' => $http,
                 'curl' => $err,

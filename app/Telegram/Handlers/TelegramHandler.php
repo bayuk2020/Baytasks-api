@@ -49,6 +49,16 @@ class TaskHandler
 
     private function handleCallback()
     {
+        // Tombol reminder agen (D-073). Bot ini ikut mengirim pengingat untuk
+        // baris yang dibuatnya sendiri, jadi tombolnya harus hidup di sini
+        // juga -- kalau tidak, tombol kelihatan ada tapi menekannya tidak
+        // mengubah apa pun, kegagalan yang paling sulit dilihat.
+        if (str_starts_with((string) $this->callbackData, 'r|')) {
+            $this->handleReminderButton();
+
+            return;
+        }
+
         if (in_array($this->callbackData, ['pulse_kerja', 'pulse_belajar', 'pulse_lainnya'])) {
             $this->handlePulseCheck();
         } elseif ($this->callbackData === 'intercept_target_tasks') {
@@ -88,6 +98,30 @@ class TaskHandler
         } elseif ($this->session->step === 'waiting_interruption_activity_legacy') {
             $this->createInterruptionTask();
         }
+    }
+
+    /**
+     * `r|<ok|tunda|batal>|<ai_reminder_id>` (D-073).
+     *
+     * Logikanya TIDAK ditulis ulang di sini: dipakai bersama Sekretaris lewat
+     * JawabReminder, supaya satu tombol "Sudah" berarti hal yang sama dari
+     * bot mana pun.
+     */
+    private function handleReminderButton(): void
+    {
+        $bagian = explode('|', (string) $this->callbackData);
+        $mode = strtolower($bagian[1] ?? '');
+        $id = (int) ($bagian[2] ?? 0);
+
+        if (! in_array($mode, ['ok', 'tunda', 'batal'], true) || $id <= 0) {
+            $this->telegram->sendMessage($this->chatId, 'Tombol tidak dikenali.');
+
+            return;
+        }
+
+        $hasil = app(\App\Services\KantorAi\JawabReminder::class)->jawab($id, $mode);
+
+        $this->telegram->sendMessage($this->chatId, $hasil['singkat']);
     }
 
     private function handlePulseCheck()

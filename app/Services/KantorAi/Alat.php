@@ -28,6 +28,15 @@ final class Alat
     /** Menulis tugas + reminder (dikirim scheduler Laravel, D-028). */
     public const CREATE_REMINDER = 'create_reminder';
 
+    /**
+     * Mencatat uang masuk/keluar lewat eksekutor AI lama (D-073 BAGIAN 2).
+     *
+     * Dijaga alat, bukan cuma prompt: ini uang. Karyawan yang tidak memegang
+     * alat ini tidak bisa menulis satu baris pun ke modul finance, walaupun
+     * modelnya menjawab `type: keuangan`.
+     */
+    public const CATAT_KEUANGAN = 'catat_keuangan';
+
     /** Menulis ide ke BayTasks. */
     public const CREATE_IDEA = 'create_idea';
 
@@ -87,6 +96,7 @@ final class Alat
         'tugas' => self::CREATE_TASK,
         'task' => self::CREATE_TASK,
         'reminder' => self::CREATE_REMINDER,
+        'keuangan' => self::CATAT_KEUANGAN,
         'ide' => self::CREATE_IDEA,
         'idea' => self::CREATE_IDEA,
         'wa' => self::KIRIM_WA,
@@ -99,6 +109,7 @@ final class Alat
     public const KETERANGAN = [
         self::CREATE_TASK => 'Buat tugas',
         self::CREATE_REMINDER => 'Buat reminder',
+        self::CATAT_KEUANGAN => 'Catat keuangan',
         self::CREATE_IDEA => 'Simpan ide',
         self::KIRIM_WA => 'Siapkan WA (lewat approval)',
         self::SERAH_TERIMA => 'Serah terima ke karyawan lain',

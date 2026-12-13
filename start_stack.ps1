@@ -193,7 +193,11 @@ function Stop-PhpMacet([int]$menit = 10) {
         try {
             Stop-Process -Id $p.ProcessId -Force -ErrorAction Stop
             $mati++
-        } catch { }
+        } catch {
+            # Kegagalan DICATAT, tidak ditelan. Penjaga yang gagal diam-diam
+            # persis seperti watchdog lama yang melaporkan "OK" selama 16 hari.
+            Write-Output ("        ! php {0} tidak bisa dihentikan: {1}" -f $p.ProcessId, $_.Exception.Message)
+        }
     }
 
     return $mati

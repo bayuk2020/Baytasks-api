@@ -65,6 +65,31 @@ class Kernel extends ConsoleKernel
             ->everyMinute();
 
         /**
+         * KANTOR AI — reminder agen (D-073 BAGIAN 3).
+         *
+         * Pemilik pengiriman tetap scheduler Laravel (D-016), bukan n8n.
+         * `->call()` karena alasan yang sama dengan jadwal lain di berkas
+         * ini: proses anak gagal sporadis di mesin ini.
+         *
+         * Tiap menit, karena jeda ulangannya 15 menit dan tundanya 10 menit;
+         * ketelitian menit itu yang membuat "tunda 10 menit" benar-benar 10
+         * menit, bukan 10-15 menit.
+         */
+        $schedule
+            ->call(function () {
+                try {
+                    app(\Illuminate\Contracts\Console\Kernel::class)->call('kantor-ai:reminder-agen');
+                } catch (\Throwable $e) {
+                    \Illuminate\Support\Facades\Log::channel('stack')->error(
+                        'kantor-ai:reminder-agen gagal: '.$e->getMessage(),
+                    );
+                }
+            })
+            ->name('kantor-ai-reminder-agen')
+            ->everyMinute()
+            ->withoutOverlapping();
+
+        /**
          * Menjalankan command untuk mengirim reminder tugas dan pulse check.
          * Command ini akan dieksekusi setiap menit oleh scheduler.
          * Logika di dalam command (SendTaskReminders.php) akan menentukan

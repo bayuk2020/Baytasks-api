@@ -193,7 +193,47 @@ class AiToolExecutor
         $response = (new TaskController())->store($request);
         $data = json_decode($response->getContent(), true);
 
-        return ['success' => true, 'task' => $data['task'] ?? $data];
+        $task = $data['task'] ?? $data;
+
+        // REMINDER YANG BENAR-BENAR BERBUNYI (D-073 BAGIAN 3).
+        //
+        // Sebelum ini "5 menit lagi ingatkan aku mandi" dijawab "Siap" dan
+        // tidak ada yang pernah datang: tool ini hanya menulis `due_at`,
+        // sementara `baytasks:reminders` butuh kolom `reminder` terisi, dan
+        // tidak ada satu pun tool reminder di AiToolRegistry. Terukur 13 Des
+        // 2026 jam 12.42.
+        //
+        // Sekarang baris `ai_reminders` dibuat di sini, dengan bot
+        // `baytasks`: pengingatnya dikirim bot yang membuatnya (D-073).
+        // Syaratnya ada JAM, bukan sekadar tanggal -- pengingat 00.00 untuk
+        // pekerjaan siang bukan pengingat, itu gangguan.
+        $waktu = (string) ($args['due_at'] ?? '');
+        $id = is_array($task) ? ($task['id'] ?? null) : null;
+
+        if ($id && $waktu !== '' && preg_match('/\d{1,2}:\d{2}/', $waktu) === 1) {
+            try {
+                $jatuh = \Illuminate\Support\Carbon::parse($waktu);
+
+                if ($jatuh->gte(now()->subMinute())) {
+                    \App\Models\AiReminder::create([
+                        'task_id' => $id,
+                        'bot' => 'baytasks',
+                        'chat_id' => null,
+                        'kirim_ke' => $jatuh->format('Y-m-d H:i:s'),
+                        'status' => \App\Models\AiReminder::STATUS_MENUNGGU,
+                    ]);
+
+                    $task['reminder_agen'] = true;
+                }
+            } catch (\Throwable $e) {
+                // Waktu yang tidak terbaca TIDAK menggagalkan tugasnya; yang
+                // hilang cuma pengingatnya, dan itu dilaporkan apa adanya.
+                $task['reminder_agen'] = false;
+                $task['reminder_error'] = $e->getMessage();
+            }
+        }
+
+        return ['success' => true, 'task' => $task];
     }
 
     /**

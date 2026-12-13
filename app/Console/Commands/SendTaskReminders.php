@@ -187,9 +187,23 @@ class SendTaskReminders extends Command
                         ]
                     ];
 
-                    $telegram->sendMessage($chatId, "🔔 <b>Halo Bayu, saat ini Anda sedang melakukan aktivitas apa?</b>", [
-                        'reply_markup' => json_encode($pulseMenu)
-                    ]);
+                    $jawabPulse = json_decode((string) $telegram->sendMessage(
+                        $chatId,
+                        "🔔 <b>Halo Bayu, saat ini Anda sedang melakukan aktivitas apa?</b>",
+                        ['reply_markup' => json_encode($pulseMenu)]
+                    ), true);
+
+                    // Log::info TIDAK dipakai di sini: .env mesin ini memakai
+                    // LOG_LEVEL=error, jadi seluruh Log::info di aplikasi ini
+                    // dibuang tanpa jejak -- itulah sebabnya pulse dan habit
+                    // tidak bisa dibuktikan dari laravel.log sama sekali.
+                    // Berkas harian ini ditulis PHP dan tidak bergantung pada
+                    // level log.
+                    $this->catatHarian(($jawabPulse['ok'] ?? false) === true
+                        ? 'denyut aktivitas TERKIRIM, message_id '.($jawabPulse['result']['message_id'] ?? '?')
+                        : 'denyut aktivitas GAGAL: '.($jawabPulse['description'] ?? 'tidak ada jawaban dari Telegram'));
+
+                    AppSetting::catatStatus('status.pulse.last_sent_at');
 
                     DB::table('telegram_sessions')->updateOrInsert(
                         ['chat_id' => $chatId],
@@ -455,9 +469,15 @@ class SendTaskReminders extends Command
                 ]
             ];
 
-            $telegram->sendMessage($chatId, $habitMessage, [
+            $jawabHabit = json_decode((string) $telegram->sendMessage($chatId, $habitMessage, [
                 'reply_markup' => json_encode($habitMarkup)
-            ]);
+            ]), true);
+
+            $this->catatHarian(($jawabHabit['ok'] ?? false) === true
+                ? sprintf('habit #%d "%s" TERKIRIM, message_id %s',
+                    $habit->id, $habit->title, $jawabHabit['result']['message_id'] ?? '?')
+                : sprintf('habit #%d "%s" GAGAL: %s',
+                    $habit->id, $habit->title, $jawabHabit['description'] ?? 'tidak ada jawaban dari Telegram'));
 
             // Jejak waktu untuk panel status di halaman Setting.
             AppSetting::catatStatus('status.habit_reminders.last_sent_at');

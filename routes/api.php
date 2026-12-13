@@ -44,6 +44,7 @@ use App\Http\Controllers\Api\N8n\JobController as N8nJobController;
 use App\Http\Controllers\Api\N8n\LlmController as N8nLlmController;
 use App\Http\Controllers\Api\N8n\GerbangController;
 use App\Http\Controllers\Api\KantorAi\ApprovalController as KantorAiApprovalController;
+use App\Http\Controllers\Api\KantorAi\BankIdeController;
 use App\Http\Controllers\Api\KantorAi\KatalogController as KantorAiKatalogController;
 use App\Http\Controllers\Api\KantorAi\PapanController as KantorAiPapanController;
 use App\Http\Controllers\Api\KantorAi\TujuanController as KantorAiTujuanController;
@@ -357,4 +358,12 @@ Route::prefix('kantor-ai')->group(function () {
     Route::post('katalog/produk', [KantorAiKatalogController::class, 'storeProduct']);
     Route::put('katalog/produk/{id}', [KantorAiKatalogController::class, 'updateProduct']);
     Route::post('katalog/produk/{id}/arsip', [KantorAiKatalogController::class, 'arsipProduct']);
+
+    // FASE 7 / D-073 BAGIAN 4: Bank Ide. Tabel `ideas` sudah lama bisa diisi
+    // -- lewat n8n, lewat Sekretaris -- tanpa satu pun layar untuk
+    // membukanya. Ide yang masuk ke tempat yang tidak pernah dibuka sama
+    // saja dengan ide yang dibuang.
+    Route::get('ide', [BankIdeController::class, 'index']);
+    Route::put('ide/{id}', [BankIdeController::class, 'update']);
+    Route::post('ide/{id}/jadikan-tugas', [BankIdeController::class, 'jadikanTugas']);
 });

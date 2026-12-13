@@ -52,24 +52,19 @@ REM   - Denyut ditulis PHP dari dalam command, bukan oleh cmd. Berkas yang
 REM     ditulis php tidak bisa berbohong soal php yang tidak jalan.
 REM   - Kalau php mengembalikan kode bukan 0, BARU satu baris dicatat ke log
 REM     harian. Gagal mencatat di situ pun tidak lagi menghalangi php.
+REM   - KUNCI SATU-INSTANCE PINDAH KE PHP. Kunci cmd lewat handle ke
+REM     worker.lock tidak pernah kedaluwarsa: loop lumpuh dari 25 November
+REM     memegangnya, dan setiap salinan baru yang dijalankan watchdog langsung
+REM     keluar dengan "Instance worker lain masih jalan" (tercatat 13.51,
+REM     13.55, 13.56 pada 13 Des). Kuncinya sendiri yang menghalangi
+REM     perbaikan. Sekarang `baytasks:reminders` memakai Cache::lock 110
+REM     detik: pemegang yang mati melepaskannya sendiri.
 REM ============================================================================
 
 cd /d C:\laragon\www\Baytasks-api
 
 set "PHP_BIN=C:\laragon\bin\php\php-8.3.30-Win32-vs16-x64\php.exe"
-set "LOCK=C:\laragon\www\Baytasks-api\worker.lock"
 
-2>nul (
-  >>"%LOCK%" (
-    call :jalan
-  )
-) || (
-  echo [%date% %time%] Instance worker lain masih jalan -- keluar. >> worker_run.log
-  exit /b 1
-)
-exit /b 0
-
-:jalan
 :loop
 
 REM Tanpa redirect: tidak ada berkas yang bisa menyandera php.

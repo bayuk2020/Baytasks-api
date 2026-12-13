@@ -2,6 +2,7 @@
 
 namespace App\Services\KantorAi;
 
+use App\Models\AiReminder;
 use App\Models\Idea;
 use App\Models\Memory;
 use App\Models\Project;
@@ -66,6 +67,29 @@ class Penangkap
             'reminded' => false,
         ]);
 
+        // TUGAS DENGAN JAM IKUT DIINGATKAN (D-073 BAGIAN 3).
+        //
+        // Sebelum ini "follow up customer jersey besok jam 10" tersimpan
+        // dengan due_at jam 10 dan tidak ada yang pernah berbunyi: kolom
+        // `reminder` null, dan `tasks.due_at` saja tidak cukup. Terukur 13
+        // Des 2026 pada task #433.
+        //
+        // Syaratnya JAM yang disebut, bukan sekadar tanggal: tugas "hari
+        // Sabtu" tanpa jam akan jatuh di 00.00, dan pengingat tengah malam
+        // untuk pekerjaan siang bukan pengingat, itu gangguan. Tanggal tanpa
+        // jam tetap muncul di papan dan di rekap pagi.
+        $adaJam = str_contains((string) ($data['due_at'] ?? ''), 'T');
+
+        if ($due !== null && $adaJam && $due->gte(WaktuKantorAi::sekarang()->subMinute())) {
+            AiReminder::create([
+                'task_id' => $task->id,
+                'bot' => $data['bot'] ?? 'sekretaris',
+                'chat_id' => $data['chat_id'] ?? null,
+                'kirim_ke' => WaktuKantorAi::untukDatabase($due),
+                'status' => AiReminder::STATUS_MENUNGGU,
+            ]);
+        }
+
         return [
             'success' => true,
             'type' => 'tugas',
@@ -114,7 +138,12 @@ class Penangkap
                 'priority' => $data['priority'] ?? 'med',
                 'tags' => $this->tags($data['project_code'] ?? null),
                 'due_at' => WaktuKantorAi::untukDatabase($due),
-                'reminder' => $lead,
+                // `reminder` SENGAJA null: kolom ini yang dibaca
+                // `baytasks:reminders`, dan reminder Sekretaris sekarang
+                // dikirim agen (D-073 BAGIAN 3). Diisi, Bayu akan menerima
+                // dua pesan untuk satu pengingat: satu template dari worker
+                // lama, satu lagi dari agen.
+                'reminder' => null,
                 'recurring' => $recurring,
                 'position' => 0,
                 'reminded' => false,
@@ -125,6 +154,20 @@ class Penangkap
                 'fire_at' => WaktuKantorAi::untukDatabase($due),
                 'channel' => 'telegram',
                 'sent' => false,
+            ]);
+
+            // Baris inilah yang benar-benar dikirim: kalimatnya ditulis
+            // model, ada tombol Sudah / Tunda / Batal, dan ulangannya tiap 15
+            // menit maksimal empat kali. `reminders` di atas tetap diisi
+            // sebagai jejak, tapi tidak ada kode yang membacanya untuk
+            // mengirim -- terukur 13 Des 2026: lima barisnya `sent = 0`
+            // semua, yang tertua jatuh tempo 8 Desember.
+            AiReminder::create([
+                'task_id' => $task->id,
+                'bot' => $data['bot'] ?? 'sekretaris',
+                'chat_id' => $data['chat_id'] ?? null,
+                'kirim_ke' => WaktuKantorAi::untukDatabase($due),
+                'status' => AiReminder::STATUS_MENUNGGU,
             ]);
 
             return [$task, $reminder];

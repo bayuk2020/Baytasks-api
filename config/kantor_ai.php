@@ -283,6 +283,21 @@ return [
             'token' => env('TG_BOT_PUBLISHER_TOKEN'),
             'secret' => env('TG_BOT_PUBLISHER_SECRET'),
         ],
+
+        /*
+         * @baytasks_bot — bot PRODUKSI, terdaftar di sini hanya supaya
+         * reminder agen bisa dikirim lewat bot yang membuatnya (D-073).
+         *
+         * `secret` sengaja KOSONG, dan itu bukan kelalaian: bot ini tidak
+         * masuk lewat gerbang Kantor AI sama sekali. Webhook-nya tetap
+         * menunjuk ke `/api/telegram/webhook` milik AI lama dan TIDAK
+         * disentuh (D-027). Secret kosong berarti setiap percobaan masuk
+         * lewat gerbang dengan kode ini gagal tertutup.
+         */
+        'baytasks' => [
+            'token' => env('TELEGRAM_BOT_TOKEN'),
+            'secret' => '',
+        ],
     ],
 
     /*
@@ -399,9 +414,65 @@ return [
     | harus di PHP — kalau tidak, ada dua daftar nilai sah yang bisa berbeda.
     |
     */
+    /*
+    |--------------------------------------------------------------------------
+    | Papan tujuan (D-073 BAGIAN 2)
+    |--------------------------------------------------------------------------
+    |
+    | Tugas kerja ke papan Kerjaan, tugas pribadi ke papan Personal. Id-nya
+    | di config, bukan ditulis langsung di kode: papan bisa diganti namanya
+    | atau dibuat ulang, dan tugas yang nyasar ke papan yang salah tidak
+    | pernah terlihat lagi.
+    |
+    */
+    'board' => [
+        'kerjaan' => (int) env('KANTOR_AI_BOARD_KERJAAN', 2),
+        'pribadi' => (int) env('KANTOR_AI_BOARD_PRIBADI', 4),
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
+    | Keuangan (D-073 BAGIAN 2)
+    |--------------------------------------------------------------------------
+    |
+    | Nama kategori di BayTasks berbahasa Inggris, pesan Bayu berbahasa
+    | Indonesia. Yang dibutuhkan peta kata, bukan panggilan model kedua.
+    | Kategori yang disebut di sini WAJIB benar-benar ada di
+    | `finance_categories`; yang tidak ada akan ditolak eksekutor AI lama --
+    | penolakan yang jujur, bukan transaksi dengan kategori karangan.
+    |
+    */
+    'keuangan' => [
+        'kata_kategori' => [
+            'bensin' => 'Transport',
+            'parkir' => 'Transport',
+            'ojek' => 'Transport',
+            'grab' => 'Transport',
+            'tol' => 'Transport',
+            'makan' => 'Food',
+            'nasi' => 'Food',
+            'warung' => 'Food',
+            'sarapan' => 'Food',
+            'kopi' => 'Consumption',
+            'rokok' => 'Consumption',
+            'jajan' => 'Consumption',
+            'snack' => 'Consumption',
+            'pulsa' => 'Bills',
+            'listrik' => 'Bills',
+            'token' => 'Bills',
+            'internet' => 'Bills',
+            'wifi' => 'Bills',
+            'obat' => 'Health',
+            'dokter' => 'Health',
+            'langganan' => 'Subscriptions',
+            'baju' => 'Shopping',
+            'belanja' => 'Shopping',
+        ],
+    ],
+
     'schema' => [
         'sekretaris' => [
-            'tipe_sah' => ['tugas', 'reminder', 'ide', 'wa', 'ngobrol', 'ambigu'],
+            'tipe_sah' => ['tugas', 'reminder', 'ide', 'wa', 'keuangan', 'ngobrol', 'ambigu'],
             'project_sah' => ['P1', 'P2', 'P3', 'P4', 'P5', 'P6', 'P7', 'P8', 'P9', 'UNIMUS', 'BISNIS', 'PRIBADI'],
             'max_balasan' => 500,
             'balasan_bawaan' => 'Siap. Kirim saja tugasnya, remindernya, atau idenya.',

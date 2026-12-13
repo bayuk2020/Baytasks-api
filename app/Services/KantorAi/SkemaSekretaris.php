@@ -43,9 +43,14 @@ class SkemaSekretaris
                 'recurrence' => ['type' => 'STRING'],
                 'project_code' => ['type' => 'STRING'],
                 'kontak' => ['type' => 'STRING'],
+                // D-073 BAGIAN 2. `ranah` memutuskan papan tujuan; kosong
+                // atau 'tidak_yakin' berarti Bayu yang memilih lewat tombol.
+                'ranah' => ['type' => 'STRING', 'enum' => ['kerjaan', 'pribadi', 'tidak_yakin']],
+                'jumlah' => ['type' => 'NUMBER'],
+                'arah' => ['type' => 'STRING', 'enum' => ['keluar', 'masuk']],
                 'confidence' => ['type' => 'NUMBER'],
             ],
-            'required' => ['type', 'title', 'balasan', 'due_at', 'recurrence', 'project_code', 'kontak', 'confidence'],
+            'required' => ['type', 'title', 'balasan', 'due_at', 'recurrence', 'project_code', 'kontak', 'ranah', 'jumlah', 'arah', 'confidence'],
         ];
     }
 
@@ -89,7 +94,7 @@ class SkemaSekretaris
      * FASE 1 inilah yang sahih — node n8n hanya meneruskan hasilnya.
      *
      * @param  array|null  $p  JSON dari model, atau null kalau tidak bisa dibaca
-     * @return array{ambigu: bool, alasan: string, type: string, title: string, balasan: string, due_at: string, recurrence: string, project_code: string, kontak: string, confidence: float}
+     * @return array{ambigu: bool, alasan: string, type: string, title: string, balasan: string, due_at: string, recurrence: string, project_code: string, kontak: string, ranah: string, jumlah: float, arah: string, confidence: float}
      */
     public static function periksa(?array $p, string $teks): array
     {
@@ -156,6 +161,38 @@ class SkemaSekretaris
 
         $kontak = $ambil('kontak');
 
+        // ---- D-073 BAGIAN 2: ranah dan keuangan ----
+
+        $ranah = strtolower($ambil('ranah'));
+
+        if (! in_array($ranah, ['kerjaan', 'pribadi'], true)) {
+            // 'tidak_yakin' BUKAN alasan ambigu: tipe-nya sudah jelas, yang
+            // belum jelas hanya papannya. Itu dijawab satu tombol, bukan
+            // dengan mengulang seluruh pertanyaan.
+            $ranah = '';
+        }
+
+        $jumlah = is_numeric($p['jumlah'] ?? null) ? (float) $p['jumlah'] : 0.0;
+        $arah = strtolower($ambil('arah'));
+
+        if (! in_array($arah, ['keluar', 'masuk'], true)) {
+            $arah = 'keluar';
+        }
+
+        if ($tipe === 'keuangan') {
+            // Uang tanpa angka tidak bisa dicatat, dan menebak angkanya
+            // jauh lebih buruk daripada bertanya.
+            if ($jumlah <= 0) {
+                $alasan[] = 'keuangan tanpa jumlah';
+            }
+
+            $due = '';
+            $ulang = '';
+            $ranah = '';
+        } else {
+            $jumlah = 0.0;
+        }
+
         if ($tipe === 'ngobrol') {
             // Ngobrol tidak menyimpan apa pun, jadi isian lain dikosongkan
             // supaya tidak ada sisa yang ikut tersimpan kalau tipe-nya salah
@@ -164,6 +201,7 @@ class SkemaSekretaris
             $ulang = '';
             $project = '';
             $kontak = '';
+            $ranah = '';
 
             if ($balasan === '') {
                 $balasan = (string) config('kantor_ai.schema.sekretaris.balasan_bawaan');
@@ -190,6 +228,9 @@ class SkemaSekretaris
             'recurrence' => $ulang,
             'project_code' => $project,
             'kontak' => $kontak,
+            'ranah' => $ranah,
+            'jumlah' => $jumlah,
+            'arah' => $arah,
             'confidence' => $yakin,
         ];
     }

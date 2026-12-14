@@ -34,6 +34,12 @@ class Idea extends Model
         return $this->belongsTo(Project::class);
     }
 
+    /** Gambar dan tautan milik ide ini (tabel sendiri, D-075). */
+    public function lampiran()
+    {
+        return $this->hasMany(IdeaLampiran::class, 'idea_id')->orderBy('urutan');
+    }
+
     /** Belum dinilai analis-ide (Fase 2). */
     public function scopeBelumDinilai($query)
     {

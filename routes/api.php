@@ -364,6 +364,10 @@ Route::prefix('kantor-ai')->group(function () {
     // membukanya. Ide yang masuk ke tempat yang tidak pernah dibuka sama
     // saja dengan ide yang dibuang.
     Route::get('ide', [BankIdeController::class, 'index']);
+    Route::post('ide', [BankIdeController::class, 'store']);
     Route::put('ide/{id}', [BankIdeController::class, 'update']);
+    Route::delete('ide/{id}', [BankIdeController::class, 'destroy']);
     Route::post('ide/{id}/jadikan-tugas', [BankIdeController::class, 'jadikanTugas']);
+    Route::post('ide/{id}/lampiran', [BankIdeController::class, 'tambahLampiran']);
+    Route::delete('ide/{id}/lampiran/{lampiranId}', [BankIdeController::class, 'hapusLampiran']);
 });

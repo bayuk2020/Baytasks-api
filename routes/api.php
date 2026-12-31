@@ -2,6 +2,19 @@
 
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Route;
+use App\Http\Controllers\Api\MuseController;
+
+Route::prefix('v1')->name('muse.')->controller(MuseController::class)->group(function () {
+    Route::get('office', 'office')->name('office');
+    Route::post('tasks/{id}/verify', 'verify')->whereNumber('id')->name('verify');
+    Route::post('tasks/{id}/decision', 'decision')->whereNumber('id')->name('decision');
+    Route::get('boards', 'boards')->name('boards');
+    Route::get('tasks', 'index')->name('index');
+    Route::get('tasks/{id}', 'show')->whereNumber('id')->name('show');
+    Route::post('tasks', 'store')->name('store');
+    Route::patch('tasks/{id}', 'update')->whereNumber('id')->name('update');
+    Route::post('tasks/{id}/comments', 'comment')->whereNumber('id')->name('comment');
+});
 
 use App\Http\Controllers\Api\TaskController;
 use App\Http\Controllers\Api\SubtaskController;
@@ -38,16 +51,8 @@ use App\Http\Controllers\Api\AnalyticsOverviewController;
 use App\Http\Controllers\Api\AnalyticsAdviceController;
 // Kantor AI. Di-alias karena nama kelasnya bertabrakan dengan controller lama
 // di namespace Api\ (mis. Api\TaskController).
-use App\Http\Controllers\Api\N8n\CaptureController as N8nCaptureController;
-use App\Http\Controllers\Api\N8n\EmployeeController as N8nEmployeeController;
-use App\Http\Controllers\Api\N8n\JobController as N8nJobController;
-use App\Http\Controllers\Api\N8n\LlmController as N8nLlmController;
-use App\Http\Controllers\Api\N8n\GerbangController;
-use App\Http\Controllers\Api\KantorAi\ApprovalController as KantorAiApprovalController;
 use App\Http\Controllers\Api\KantorAi\BankIdeController;
 use App\Http\Controllers\Api\KantorAi\KatalogController as KantorAiKatalogController;
-use App\Http\Controllers\Api\KantorAi\PapanController as KantorAiPapanController;
-use App\Http\Controllers\Api\KantorAi\TujuanController as KantorAiTujuanController;
 
 /*
 |--------------------------------------------------------------------------
@@ -286,69 +291,8 @@ Route::apiResource('quarterly-plans', QuarterlyPlanController::class)->only(['st
 
 Route::post('/telegram/webhook', [TelegramWebhookController::class, 'handle']);
 
-// =========================
-// KANTOR AI -- dipanggil n8n
-// =========================
-// SATU-SATUNYA grup route di berkas ini yang punya penjaga: header X-N8N-Key,
-// dicek middleware VerifyN8nKey ke config('services.n8n.key'). Route di atas
-// SENGAJA tidak disentuh (D-025) -- menambah auth ke sana berisiko mematikan
-// frontend dan bot yang sudah jalan.
-//
-// Bedanya dengan route lain di berkas ini: waktu masuk dan keluar ISO-8601
-// +07:00, bukan epoch milliseconds. n8n dan hasil eval memakai ISO.
-
-Route::middleware('n8n.key')->prefix('n8n')->group(function () {
-    // Profil karyawan, dibaca saat workflow jalan (D-004).
-    Route::get('employees', [N8nEmployeeController::class, 'index']);
-    Route::get('employees/{code}', [N8nEmployeeController::class, 'show']);
-
-    // Antrian job. `macet` didaftarkan SEBELUM `{id}` -- kalau ditaruh sesudah,
-    // Laravel akan mengira "macet" adalah sebuah id.
-    Route::post('jobs', [N8nJobController::class, 'store']);
-    Route::get('jobs/macet', [N8nJobController::class, 'macet']);
-    // FASE 2. `serah-terima` juga didaftarkan sebelum `{id}`, alasan sama.
-    Route::post('jobs/serah-terima', [N8nJobController::class, 'serahTerima']);
-    Route::get('jobs/{id}/konteks', [N8nJobController::class, 'konteks']);
-    Route::patch('jobs/{id}', [N8nJobController::class, 'update']);
-
-    // Otak bersama (FASE 1): satu panggilan LLM untuk satu karyawan, dengan
-    // rantai fallback, mode JSON, validasi di PHP, dan pencatatan biaya.
-    Route::post('llm', N8nLlmController::class);
-
-    // Keluaran Sekretaris, mendarat di tabel yang sudah ada.
-    Route::post('tasks', [N8nCaptureController::class, 'task']);
-    Route::post('reminders', [N8nCaptureController::class, 'reminder']);
-    Route::post('ideas', [N8nCaptureController::class, 'idea']);
-    Route::post('private', [N8nCaptureController::class, 'private']);
-
-    // Gerbang Telegram generik (FASE 2): satu jalur untuk SEMUA karyawan,
-    // dipanggil satu workflow n8n di path /webhook/tg/<kode>. Verifikasi
-    // secret per karyawan ada di dalam `masuk`, bukan di n8n, supaya
-    // menambah karyawan tidak butuh perubahan env service n8n (D-068).
-    Route::post('tg/masuk', [GerbangController::class, 'masuk']);
-    Route::post('tg/keluar', [GerbangController::class, 'keluar']);
-});
-
-// =========================
-// KANTOR AI -- dipakai UI BayTasks
-// =========================
-// Pintu KEDUA approval, dan angka untuk halaman "Kantor AI". Tanpa auth,
-// mengikuti pola route lain di berkas ini (lihat `finance/*`): aplikasi satu
-// pengguna di localhost, dan menambah auth ke sebagian route saja akan
-// mematikan frontend yang sudah jalan (D-025). Dicatat di docs/BACKLOG.md.
-
+// Katalog dan Bank Ide tetap dipakai halaman masing-masing.
 Route::prefix('kantor-ai')->group(function () {
-    Route::get('karyawan', [KantorAiPapanController::class, 'karyawan']);
-    Route::get('jobs', [KantorAiPapanController::class, 'jobs']);
-    Route::get('approvals', [KantorAiApprovalController::class, 'index']);
-    Route::get('approvals/{id}', [KantorAiApprovalController::class, 'show']);
-    Route::post('approvals/{id}/putuskan', [KantorAiApprovalController::class, 'putuskan']);
-
-    // FASE 3: tujuan CEO. Ada di HTTP karena bot CEO belum punya token (C1).
-    Route::get('tujuan', [KantorAiTujuanController::class, 'index']);
-    Route::post('tujuan', [KantorAiTujuanController::class, 'store']);
-    Route::post('tujuan/{id}/putaran', [KantorAiTujuanController::class, 'putaran']);
-
     // FASE 4 (lanjutan): katalog brand + produk (D-072). Fakta produk adalah
     // satu-satunya sumber klaim yang sah, jadi harus bisa diisi dari layar —
     // daftar yang hanya bisa diisi lewat terminal akan tetap kosong.

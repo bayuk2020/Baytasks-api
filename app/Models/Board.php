@@ -9,6 +9,12 @@ class Board extends Model
     protected $table =
         'boards';
 
+    protected static function booted(): void
+    {
+        static::deleting(fn (Board $board) => abort_if($board->tasks()
+            ->where(fn ($q) => $q->whereNotNull('muse_status')->orWhereNotNull('assignee'))->exists(), 409));
+    }
+
     protected $fillable = [
 
         'project_id',

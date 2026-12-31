@@ -9,6 +9,20 @@ class Task extends Model
 {
     use HasFactory;
 
+    protected $hidden = ['muse_work', 'muse_status', 'assignee'];
+
+    protected static function booted(): void
+    {
+        // Muse writes are authorized under a row lock and saved quietly.
+        static::updating(function (Task $task) {
+            if ($task->getOriginal('muse_status') !== null || $task->getOriginal('assignee') !== null) {
+                abort_if(array_diff(array_keys($task->getDirty()), ['position', 'updated_at', 'reminded']), 409,
+                    'Kelola tugas ini melalui Kantor AI.');
+            }
+        });
+        static::deleting(fn (Task $task) => abort_if($task->muse_status !== null || $task->assignee !== null, 409));
+    }
+
     // =========================
     // TABLE
     // =========================
@@ -39,6 +53,7 @@ class Task extends Model
     // CASTS
     // =========================
     protected $casts = [
+        'muse_work' => 'array',
         'tags' => 'array',
         'due_at' => 'datetime',
         'completed_at' => 'datetime',
@@ -63,6 +78,11 @@ class Task extends Model
     public function subtasks()
     {
         return $this->hasMany(Subtask::class)->orderBy('position', 'asc');
+    }
+
+    public function board()
+    {
+        return $this->belongsTo(Board::class);
     }
 
     public function attachments()

@@ -168,7 +168,7 @@ class HabitHandler
                 $index = (int)$matches[1] - 1;
                 if (isset($openTasks[$index])) {
                     $task = $openTasks[$index];
-                    \App\Models\Task::where('id', $task->id)->update(['completed_at' => now(), 'column_key' => 'done']);
+                    $task->update(['completed_at' => now(), 'column_key' => 'done']);
                     $this->telegram->sendMessage($this->chatId, "✅ Mantap kawan! Tugas \"<b>" . htmlspecialchars($task->title, ENT_QUOTES, 'UTF-8') . "</b>\" berhasil diselesaikan!");
                     $this->showLeisureTasks();
                 } else {

@@ -6,6 +6,9 @@ use App\Http\Controllers\Api\MuseController;
 
 Route::prefix('v1')->name('muse.')->controller(MuseController::class)->group(function () {
     Route::get('office', 'office')->name('office');
+    Route::get('owner/office', 'office')->name('owner.office');
+    Route::get('owner/tasks/{id}', 'show')->whereNumber('id')->name('owner.show');
+    Route::post('owner/tasks/{id}/decision', 'decision')->whereNumber('id')->name('owner.decision');
     Route::post('tasks/{id}/verify', 'verify')->whereNumber('id')->name('verify');
     Route::post('tasks/{id}/decision', 'decision')->whereNumber('id')->name('decision');
     Route::get('boards', 'boards')->name('boards');

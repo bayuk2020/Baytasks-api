@@ -25,6 +25,12 @@ class MuseAccess
         // Header ini hanya dipercaya di route owner/* yang dilindungi aplikasi
         // Cloudflare Access khusus email Bayu (bukan route bypass PIC).
         $email = strtolower(trim((string) $request->header('Cf-Access-Authenticated-User-Email', '')));
+        // Jalur proxy same-origin dari Worker BayTasks: email diteruskan hanya
+        // bila secret proxy cocok, jadi header ini tidak bisa dipalsukan publik.
+        $proxySecret = (string) env('BAYTASKS_OWNER_PROXY_SECRET', '');
+        if ($proxySecret !== '' && hash_equals($proxySecret, (string) $request->header('X-BayTasks-Proxy-Secret', ''))) {
+            $email = strtolower(trim((string) $request->header('X-BayTasks-Owner-Email', '')));
+        }
         if ($request->routeIs('muse.owner.*')) {
             abort_unless(in_array($email, self::OWNER_EMAILS, true), 401);
             $owner = new ApiToken();

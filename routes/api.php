@@ -3,6 +3,7 @@
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Route;
 use App\Http\Controllers\Api\MuseController;
+use App\Http\Controllers\Api\MuseModuleController;
 
 Route::prefix('v1')->name('muse.')->controller(MuseController::class)->group(function () {
     Route::get('office', 'office')->name('office');
@@ -17,6 +18,14 @@ Route::prefix('v1')->name('muse.')->controller(MuseController::class)->group(fun
     Route::post('tasks', 'store')->name('store');
     Route::patch('tasks/{id}', 'update')->whereNumber('id')->name('update');
     Route::post('tasks/{id}/comments', 'comment')->whereNumber('id')->name('comment');
+    Route::post('boards', 'storeBoard')->name('boards.store');
+    Route::patch('boards/{id}', 'updateBoard')->whereNumber('id')->name('boards.update');
+    Route::delete('boards/{id}', 'destroyBoard')->whereNumber('id')->name('boards.destroy');
+});
+
+Route::prefix('v1')->name('muse.modules.')->controller(MuseModuleController::class)->group(function () {
+    Route::get('modules', 'catalog')->name('catalog');
+    Route::any('modules/{path}', 'dispatch')->where('path', '.*')->name('dispatch');
 });
 
 use App\Http\Controllers\Api\TaskController;
@@ -297,7 +306,7 @@ Route::post('/telegram/webhook', [TelegramWebhookController::class, 'handle']);
 // Katalog dan Bank Ide tetap dipakai halaman masing-masing.
 Route::prefix('kantor-ai')->group(function () {
     // FASE 4 (lanjutan): katalog brand + produk (D-072). Fakta produk adalah
-    // satu-satunya sumber klaim yang sah, jadi harus bisa diisi dari layar —
+    // satu-satunya sumber klaim yang sah, jadi harus bisa diisi dari layar ΓÇö
     // daftar yang hanya bisa diisi lewat terminal akan tetap kosong.
     Route::get('katalog', [KantorAiKatalogController::class, 'index']);
     Route::post('katalog/brand', [KantorAiKatalogController::class, 'storeBrand']);

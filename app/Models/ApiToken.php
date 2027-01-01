@@ -20,14 +20,14 @@ class ApiToken extends Model
         if (! in_array($owner, self::OWNERS, true)) {
             return [];
         }
-        if ($owner === 'edith') {
-            return ['tasks:read', 'tasks:comment'];
-        }
+        $base = ['dashboard', 'tasks:read', 'tasks:write', 'tasks:comment', 'modules:read'];
 
-        return ['tasks:read', 'tasks:write', ...match ($owner) {
-            'han' => ['tasks:create', 'tasks:assign', 'finance:read', 'admin', 'tasks:verify'],
+        return [...$base, ...match ($owner) {
+            'han' => ['tasks:create', 'tasks:assign', 'finance:read', 'finance:write', 'admin', 'tasks:verify'],
+            'yurneth' => ['tasks:create', 'tasks:assign', 'finance:read', 'finance:write', 'admin', 'tasks:verify'],
+            'edith' => ['tasks:create', 'tasks:assign', 'finance:read', 'finance:write', 'admin', 'tasks:verify'],
             'rinne' => ['tasks:verify'],
-            'rihwa' => ['finance:read'],
+            'rihwa' => ['finance:read', 'finance:write'],
             default => [],
         }];
     }

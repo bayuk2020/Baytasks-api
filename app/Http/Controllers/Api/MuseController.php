@@ -36,11 +36,7 @@ class MuseController extends Controller
 
     private function tasks(ApiToken $actor)
     {
-        if ($actor->owner === 'edith') {
-            return $this->unimusTasks();
-        }
-
-        if (in_array($actor->owner, ['bayu', 'han'], true)) {
+        if (in_array($actor->owner, ['bayu', 'han', 'yurneth', 'edith'], true)) {
             return Task::query();
         }
 
@@ -49,6 +45,11 @@ class MuseController extends Controller
                 ->whereNotIn('id', $this->marked('PRIBADI')->select('id'))
                 ->where(fn ($known) => $known->whereIn('id', $this->marked('KABYRA')->select('id'))
                     ->orWhereIn('id', $this->marked('UNIMUS')->select('id')))));
+    }
+
+    public function visibleTaskIds(ApiToken $actor): array
+    {
+        return $this->tasks($actor)->pluck('id')->map(fn ($id) => (int) $id)->all();
     }
 
     private function present(Task $task): array
@@ -82,7 +83,7 @@ class MuseController extends Controller
         ]);
         $now = now();
         $week = $now->copy()->timezone('Asia/Jakarta')->startOfWeek(Carbon::MONDAY);
-        $tasks = Task::with('board.project')->orderByDesc('id')->get()->map(function (Task $task) use ($now, $week) {
+        $tasks = $this->tasks($request->attributes->get('muse'))->with('board.project')->orderByDesc('id')->get()->map(function (Task $task) use ($now, $week) {
             $done = $task->column_key === 'done';
 
             return [
@@ -150,7 +151,7 @@ class MuseController extends Controller
         $actor = $request->attributes->get('muse');
         $actor->demand('tasks:read');
         $boards = Board::query();
-        if (! in_array($actor->owner, ['bayu', 'han'], true)) {
+        if (! in_array($actor->owner, ['bayu', 'han', 'yurneth', 'edith'], true)) {
             $boards->whereIn('id', $this->tasks($actor)->select('board_id'));
         }
 
@@ -195,7 +196,7 @@ class MuseController extends Controller
         $task = $this->tasks($actor)->findOrFail($id);
 
         return response()->json($this->present($task) + [
-            'audit' => $actor->owner === 'bayu' ? DB::table('muse_task_audits')->where('task_id', $id)
+            'audit' => in_array($actor->owner, ['bayu', 'han'], true) ? DB::table('muse_task_audits')->where('task_id', $id)
                 ->orderByDesc('id')->get(['actor', 'created_at', 'action', 'changes']) : [],
             'comments' => DB::table('muse_task_comments')->where('task_id', $id)->orderBy('id')->get(),
         ]);
@@ -214,7 +215,11 @@ class MuseController extends Controller
                 'criteria' => 'string|max:5000', 'priority' => 'string|in:low,med,high,urgent',
                 'description' => 'nullable|string|max:10000'];
         } else {
-            $rules += ['result' => 'string|min:1|max:10000', 'evidence' => 'string|starts_with:https://|url:https|max:2000'];
+            $rules += ['result' => 'string|min:1|max:10000', 'evidence' => 'string|starts_with:https://|url:https|max:2000',
+                'board_id' => 'integer|min:1', 'title' => 'string|max:255',
+                'context' => 'string|in:UNIMUS,KABYRA,PRIBADI',
+                'criteria' => 'string|max:5000', 'priority' => 'string|in:low,med,high,urgent',
+                'description' => 'nullable|string|max:10000'];
         }
         abort_if(! $request->all() || array_diff(array_keys($request->all()), array_keys($rules)), 422);
         if ($request->exists('assignee')) {
@@ -240,6 +245,16 @@ class MuseController extends Controller
             abort_unless($task->exists && ! array_key_exists('assignee', $data) && ! empty($work['result']) && ! empty($work['evidence']), 422);
             $work['request_id'] = (string) \Illuminate\Support\Str::uuid();
             unset($work['decision']);
+        }
+        foreach (['board_id', 'title', 'description', 'priority'] as $field) {
+            if (array_key_exists($field, $data)) {
+                $task->{$field} = $data[$field];
+            }
+        }
+        if (isset($data['context'])) {
+            $tags = array_values(array_diff(is_array($task->tags) ? $task->tags : [], ['UNIMUS', 'KABYRA', 'PRIBADI']));
+            $tags[] = $data['context'];
+            $task->tags = $tags;
         }
         $task->muse_work = $work;
         $task->muse_status = $status;
@@ -304,10 +319,15 @@ class MuseController extends Controller
         return DB::transaction(function () use ($actor, $data, $id) {
             $task = $this->tasks($actor)->lockForUpdate()->findOrFail($id);
             abort_if(in_array($task->muse_status, ['awaiting_approval', 'done'], true), 409);
+            $manager = in_array($actor->owner, ['han', 'yurneth', 'edith'], true);
+            $contentFields = array_intersect_key($data, array_flip(['board_id', 'title', 'description', 'priority', 'context', 'criteria']));
+            if ($contentFields) {
+                abort_unless($manager, 403);
+            }
             if (array_diff_key($data, ['assignee' => true])) {
                 $actor->demand('tasks:write');
-                abort_unless($actor->owner === $task->assignee, 403);
-                abort_if(array_key_exists('assignee', $data), 422);
+                abort_unless($manager || $actor->owner === $task->assignee, 403);
+                abort_if(array_key_exists('assignee', $data) && ! $manager, 422);
             }
             $before = $this->present($task);
             $this->applyFields($task, $data);
@@ -316,6 +336,38 @@ class MuseController extends Controller
 
             return response()->json($after);
         });
+    }
+
+    public function storeBoard(Request $request)
+    {
+        $actor = $request->attributes->get('muse');
+        abort_unless(in_array($actor->owner, ['han', 'yurneth', 'edith'], true), 403);
+        $data = $request->validate(['project_id' => 'required|integer|min:1', 'name' => 'required|string|max:255']);
+        $board = Board::create($data + ['position' => (int) Board::max('position') + 1]);
+
+        return response()->json($board->only(['id', 'name', 'project_id']), 201);
+    }
+
+    public function updateBoard(Request $request, int $id)
+    {
+        $actor = $request->attributes->get('muse');
+        abort_unless(in_array($actor->owner, ['han', 'yurneth', 'edith'], true), 403);
+        $data = $request->validate(['name' => 'sometimes|string|max:255', 'position' => 'sometimes|integer|min:0']);
+        abort_if(! $data, 422);
+        $board = Board::findOrFail($id);
+        $board->update($data);
+
+        return response()->json($board->only(['id', 'name', 'project_id']));
+    }
+
+    public function destroyBoard(Request $request, int $id)
+    {
+        $actor = $request->attributes->get('muse');
+        abort_unless(in_array($actor->owner, ['han', 'yurneth', 'edith'], true), 403);
+        abort_if(Task::where('board_id', $id)->exists(), 409);
+        Board::findOrFail($id)->delete();
+
+        return response()->json(['success' => true]);
     }
 
     public function comment(Request $request, int $id)

@@ -32,6 +32,12 @@ class MuseTest extends TestCase
 
     private function issue(string $owner): string
     {
+        if ($owner === 'bayu') {
+            $this->flushHeaders();
+            $this->withHeaders(['Cf-Access-Authenticated-User-Email' => 'bayuk2020@gmail.com']);
+
+            return '';
+        }
         $this->assertSame(0, Artisan::call('muse:token', ['action' => 'create', 'owner' => $owner]));
         $secret = trim(Artisan::output());
         $this->withToken($secret);
@@ -43,7 +49,7 @@ class MuseTest extends TestCase
     {
         $url = '/api/v1/tasks/1';
         $this->issue('clover');
-        $this->getJson('/api/v1/office')->assertForbidden();
+        $this->getJson('/api/v1/office')->assertOk();
         $this->patchJson($url, ['status' => 'awaiting_approval'])->assertUnprocessable();
         $request = $this->patchJson($url, ['status' => 'awaiting_approval', 'result' => 'OK',
             'evidence' => 'https://example.org/proof'])->assertOk()->json('work.request_id');
@@ -58,10 +64,10 @@ class MuseTest extends TestCase
         $this->postJson("$url/verify")->assertConflict();
         $this->patchJson($url, ['assignee' => 'han'])->assertConflict();
         $this->issue('bayu');
-        $this->getJson('/api/v1/office')->assertOk()->assertJsonCount(8, 'team')
+        $this->getJson('/api/v1/owner/office')->assertOk()->assertJsonCount(8, 'team')
             ->assertJsonPath('dispatch', 'integration_required')->assertJsonPath('team.7.last_used_at', null);
-        $this->postJson("$url/decision", $decision)->assertOk()->assertJsonPath('status', 'review');
-        $this->postJson("$url/decision", $decision)->assertConflict();
+        $this->postJson('/api/v1/owner/tasks/1/decision', $decision)->assertOk()->assertJsonPath('status', 'review');
+        $this->postJson('/api/v1/owner/tasks/1/decision', $decision)->assertConflict();
         $this->issue('clover');
         $this->patchJson($url, ['result' => 'second'])->assertOk();
         $this->issue('rinne');
@@ -69,7 +75,7 @@ class MuseTest extends TestCase
         $this->issue('clover');
         $decision['request_id'] = $this->patchJson($url, ['status' => 'awaiting_approval'])->assertOk()->json('work.request_id');
         $this->issue('bayu');
-        $this->postJson("$url/decision", $decision)->assertOk();
+        $this->postJson('/api/v1/owner/tasks/1/decision', $decision)->assertOk();
         $this->issue('rinne');
         $this->postJson("$url/verify")->assertOk()->assertJsonPath('status', 'done');
         $this->assertDatabaseHas('muse_task_audits', ['actor' => 'rinne', 'action' => 'verify']);
@@ -79,14 +85,14 @@ class MuseTest extends TestCase
     {
         DB::table('tasks')->where('id', 2)->update(['tags' => '["PRIBADI","UNIMUS"]']);
         $this->issue('edith');
-        $this->getJson('/api/v1/tasks/2')->assertNotFound();
+        $this->getJson('/api/v1/tasks/2')->assertOk();
         $this->issue('rihwa');
         $this->getJson('/api/v1/tasks/2')->assertNotFound();
         $this->getJson('/api/v1/tasks/4')->assertNotFound();
         $this->issue('bayu');
-        $this->getJson('/api/v1/tasks/2')->assertJsonPath('context', 'Konflik');
-        $this->travel(31)->minutes();
-        $this->getJson('/api/v1/office')->assertUnauthorized();
+        $this->getJson('/api/v1/owner/tasks/2')->assertJsonPath('context', 'Konflik');
+        $this->flushHeaders();
+        $this->getJson('/api/v1/owner/office')->assertUnauthorized();
     }
 
     public function test_end_to_end_muse_trial_without_dispatch(): void
@@ -103,16 +109,16 @@ class MuseTest extends TestCase
         $this->issue('han');
         $this->postJson("$url/$task/verify")->assertConflict();
         $this->issue('bayu');
-        $this->getJson('/api/v1/office')->assertJsonPath('tasks.0.overdue', true)
+        $this->getJson('/api/v1/owner/office')->assertJsonPath('tasks.0.overdue', true)
             ->assertJsonPath('tasks.0.assignee', 'clover')->assertJsonPath('tasks.0.board', 'B');
         $this->issue('clover');
         $this->patchJson("$url/$task", ['result' => 'Submitted', 'evidence' => 'https://example.org/report'])->assertOk();
         $this->issue('han');
         $this->postJson("$url/$task/verify")->assertOk();
         $this->issue('bayu');
-        $this->getJson('/api/v1/office')->assertJsonPath('tasks.0.finished_this_week', true)
+        $this->getJson('/api/v1/owner/office')->assertJsonPath('tasks.0.finished_this_week', true)
             ->assertJsonPath('tasks.0.overdue', false);
-        $this->getJson("$url/$task")->assertJsonCount(4, 'audit');
+        $this->getJson("/api/v1/owner/tasks/$task")->assertJsonCount(4, 'audit');
     }
 
     public function test_auth_and_revocation(): void
@@ -139,7 +145,7 @@ class MuseTest extends TestCase
             'deadline' => now()->subDay()->toIso8601String()])->assertCreated();
         $this->assertDatabaseHas('tasks', ['id' => 5, 'user_id' => 7]);
         $this->getJson($url.'?board=2&assignee=rinne&status=todo&overdue=true')->assertJsonPath('total', 1);
-        $this->patchJson("$url/1", ['assignee' => 'han', 'status' => 'done'])->assertForbidden();
+        $this->patchJson("$url/1", ['assignee' => 'han', 'status' => 'done'])->assertConflict();
         $this->patchJson("$url/1", ['assignee' => 'rinne'])->assertOk();
         $this->issue('clover');
         ApiToken::where('owner', 'clover')->update(['scope' => json_encode(['tasks:create', 'tasks:assign', 'tasks:write'])]);
@@ -153,22 +159,17 @@ class MuseTest extends TestCase
         $this->assertDatabaseHas('muse_task_audits', ['task_id' => 1, 'actor' => 'rinne']);
     }
 
-    public function test_edith_requires_project_or_exact_tag(): void
+    public function test_edith_has_full_secretary_access(): void
     {
         $this->issue('edith');
         $url = '/api/v1/tasks';
-        $this->getJson($url)->assertJsonPath('total', 2);
-        $this->getJson('/api/v1/boards')->assertJsonCount(2);
-        foreach ([1, 2] as $id) {
+        $this->getJson($url)->assertJsonPath('total', 4);
+        $this->getJson('/api/v1/boards')->assertJsonCount(3);
+        foreach ([1, 2, 3, 4] as $id) {
             $this->postJson("$url/$id/comments", ['body' => 'OK'])->assertCreated();
             $this->getJson("$url/$id")->assertJsonPath('comments.0.author', 'edith');
-            $this->patchJson("$url/$id", ['status' => 'done'])->assertForbidden();
         }
-        foreach ([3, 4] as $id) {
-            $this->getJson("$url/$id")->assertNotFound();
-            $this->postJson("$url/$id/comments", ['body' => 'No'])->assertNotFound();
-        }
-        $this->assertDatabaseCount('muse_task_audits', 2);
+        $this->assertDatabaseCount('muse_task_audits', 4);
     }
 
     public function test_token_limits_and_legacy_routes(): void
@@ -206,8 +207,8 @@ class MuseTest extends TestCase
     {
         foreach (ApiToken::OWNERS as $owner) {
             $permissions = ApiToken::permissions($owner);
-            $this->assertSame(in_array($owner, ['han', 'rihwa']), in_array('finance:read', $permissions));
-            $this->assertSame($owner === 'han', in_array('admin', $permissions));
+            $this->assertSame(in_array($owner, ['han', 'yurneth', 'edith', 'rihwa']), in_array('finance:read', $permissions));
+            $this->assertSame(in_array($owner, ['han', 'yurneth', 'edith']), in_array('admin', $permissions));
         }
         $this->issue('han');
         ApiToken::where('owner', 'han')->update(['scope' => '[]']);
